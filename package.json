@@ -13,7 +13,7 @@
   ],
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --test src/sql.test.ts"
+    "test": "node --test src/sql.test.ts src/postgres-connection.test.ts src/mysql-packet-limit.test.ts src/operation-target.test.ts test/*.test.cjs"
   },
   "dependencies": {
     "mysql2": "3.26.0",
