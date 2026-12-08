@@ -1,0 +1,150 @@
+name: Verify production VSIX
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Version tag pointing to the dispatched master commit (blank for tests only)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  platform-storage:
+    if: github.repository == 'declanjquinn/vscode-sql-workbench' && github.ref == 'refs/heads/master' && github.event.repository.default_branch == 'master'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [windows-2022, macos-15]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '26.14.0'
+      - run: npm ci --ignore-scripts
+      - run: node --test test/query-binding-store.test.cjs test/used-session-store.test.cjs test/profile-store.test.cjs test/partial-write-store.test.cjs test/connections.test.cjs
+  acceptance:
+    if: github.repository == 'declanjquinn/vscode-sql-workbench' && github.ref == 'refs/heads/master' && github.event.repository.default_branch == 'master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.tested.outputs.digest }}
+      vsix: ${{ steps.tested.outputs.vsix }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '26.14.0'
+      - name: Verify the dispatch and release tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/master ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          if [[ -n "$RELEASE_TAG" ]]; then
+            if [[ "$GITHUB_REF_PROTECTED" != true ]]; then
+              echo "Protect the master branch in GitHub before attesting a release." >&2
+              exit 1
+            fi
+            expected_tag="v$(node -p 'require("./package.json").version')"
+            if [[ "$RELEASE_TAG" != "$expected_tag" ]]; then
+              echo "The release tag must match the version in package.json ($expected_tag)." >&2
+              exit 1
+            fi
+            if [[ "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "The release tag must point to the dispatched master commit ($GITHUB_SHA)." >&2
+              exit 1
+            fi
+          fi
+      - run: npm ci --ignore-scripts
+      - name: Prepare verified Linux VS Code
+        run: |
+          curl --proto '=https' --fail --show-error --silent --location \
+            https://vscode.download.prss.microsoft.com/dbazure/download/stable/fd90a6deb021003d28f232fd2199a70348aa3d28/code-stable-x64-1796167592.tar.gz \
+            --output "$RUNNER_TEMP/code.tar.gz"
+          cd "$RUNNER_TEMP"
+          echo 'f1ded37104f5e121d475256593bf47de8863ad404237e8c7110d8edf54e19d46  code.tar.gz' | sha256sum --check --strict
+          tar --no-same-owner -xzf code.tar.gz
+          echo "VSCODE_BIN=$RUNNER_TEMP/VSCode-linux-x64/code" >> "$GITHUB_ENV"
+      - name: Install the disposable pool fixture runtime
+        run: |
+          sudo apt-get update -qq
+          cd "$RUNNER_TEMP"
+          apt-get download pgbouncer=1.22.0-1build4
+          echo '92d8939402289a1d57c23a3ced8cd741e935872a366c6632fd1f546e6243fb12  pgbouncer_1.22.0-1build4_amd64.deb' | sha256sum --check --strict
+          sudo apt-get install -y --no-install-recommends ./pgbouncer_1.22.0-1build4_amd64.deb
+          echo "PGBOUNCER_BIN=/usr/sbin/pgbouncer" >> "$GITHUB_ENV"
+      - name: Test the packaged release
+        id: tested
+        run: |
+          test -z "$(git status --porcelain)"
+          npm run test:release
+          test -z "$(git status --porcelain)"
+          read -r digest vsix < dist/tested-vsix.sha256
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$vsix" =~ ^vscode-sql-workbench-[0-9A-Za-z.+-]+\.vsix$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "vsix=$vsix" >> "$GITHUB_OUTPUT"
+      - name: Check the minimum supported extension host
+        env:
+          VSIX: ${{ steps.tested.outputs.vsix }}
+          TESTED_DIGEST: ${{ steps.tested.outputs.digest }}
+        run: |
+          mkdir "$RUNNER_TEMP/minimum"
+          cd "$RUNNER_TEMP/minimum"
+          curl --proto '=https' --fail --show-error --silent --location \
+            https://vscode.download.prss.microsoft.com/dbazure/download/stable/89de5a8d4d6205e5b11647eb6a74844ca23d2573/code-stable-x64-1717530197.tar.gz \
+            --output code.tar.gz
+          echo '6d1607e770eb638e653510d927e9b6350a14f9826ca140d2339ba970c7fcfdfa  code.tar.gz' | sha256sum --check --strict
+          tar --no-same-owner -xzf code.tar.gz
+          cd "$GITHUB_WORKSPACE"
+          VSCODE_BIN="$RUNNER_TEMP/minimum/VSCode-linux-x64/code" bash test/vscode/host-smoke.sh "$VSIX"
+          printf '%s  %s\n' "$TESTED_DIGEST" "$VSIX" | cmp - dist/tested-vsix.sha256
+          sha256sum --check --strict dist/tested-vsix.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        with:
+          name: tested-vsix-${{ github.run_attempt }}
+          path: |
+            ${{ steps.tested.outputs.vsix }}
+            dist/tested-vsix.sha256
+          if-no-files-found: error
+  attest:
+    if: inputs.release_tag != ''
+    needs: [acceptance, platform-storage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Require the acceptance artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.acceptance.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.acceptance.outputs.artifact-id }}
+          merge-multiple: true
+      - name: Verify the acceptance-tested package
+        env:
+          VSIX: ${{ needs.acceptance.outputs.vsix }}
+          TESTED_DIGEST: ${{ needs.acceptance.outputs.digest }}
+        run: |
+          printf '%s  %s\n' "$TESTED_DIGEST" "$VSIX" | cmp - dist/tested-vsix.sha256
+          sha256sum --check --strict dist/tested-vsix.sha256
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: ${{ needs.acceptance.outputs.vsix }}
