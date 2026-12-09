@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { splitStatements, splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, triggerSqlPreview, isSelect, isEditableSelect, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, postgresEncodingCommand, requiresPostgresSessionAffinity,
-  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan } from './sql.ts';
+  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason } from './sql.ts';
 import type { Dialect } from './sql.ts';
 
 const texts = (sql: string, d: Dialect) => splitStatements(sql, d).map(s => s.text);
@@ -621,6 +621,47 @@ test('MySQL-family production distinguishes implicit commits from temporary tabl
   assert.equal(mayImplicitlyCommit('LOAD DATA INFILE \'fixture.txt\' INTO TABLE orders', 'mysql'), true);
   assert.equal(mayImplicitlyCommit('LOAD DATA INFILE \'fixture.txt\' INTO TABLE orders', 'mariadb'), false);
   assert.equal(mayImplicitlyCommit('ALTER TABLE orders ADD COLUMN note TEXT', 'postgres'), false);
+});
+
+test('high-risk statements: UPDATE or DELETE without a top-level WHERE, TRUNCATE, DROP, and SQL that cannot be checked', () => {
+  const updateAll = 'This UPDATE has no WHERE clause and can change every row.';
+  const deleteAll = 'This DELETE has no WHERE clause and can delete every row.';
+  const drop = 'DROP permanently removes database objects and any data in them.';
+  const unchecked = 'This SQL could not be fully checked and may run UPDATE, DELETE, TRUNCATE or DROP.';
+  const check = (dialect: Dialect, cases: [string, string | undefined][]) => {
+    for (const [sql, reason] of cases) assert.equal(highRiskReason(sql, dialect), reason, `${dialect}: ${sql}`);
+  };
+  for (const dialect of ['mysql', 'mariadb', 'postgres'] as const) check(dialect, [
+    ['DELETE FROM orders', deleteAll], ['/* tidy */ delete from orders limit 10;', deleteAll],
+    ['UPDATE orders SET fee = (SELECT fee FROM fees WHERE id = 1)', updateAll],
+    ['DELETE FROM orders WHERE id IN (SELECT id FROM old)', undefined], ['UPDATE orders SET fee = 5 WHERE id = 1 LIMIT 1', undefined],
+    ['WITH old AS (SELECT id FROM orders WHERE id < 5) DELETE FROM orders', deleteAll],
+    ['WITH old AS (SELECT id FROM orders) UPDATE orders SET fee = 5 WHERE id IN (SELECT id FROM old)', undefined],
+    ['EXPLAIN DELETE FROM orders', undefined], ['EXPLAIN ANALYZE DELETE FROM orders', deleteAll],
+    ['TRUNCATE TABLE orders', 'TRUNCATE deletes every row.'], ['DROP TABLE orders', drop], ['drop database shop', drop],
+    ['SELECT * FROM orders FOR UPDATE', undefined], ["SELECT 'DELETE FROM orders'", undefined], ['-- DROP TABLE orders\nSELECT 1', undefined],
+    ['SELECT TRUNCATE(1.5, 0)', undefined], ['INSERT INTO orders VALUES (1)', undefined], ['SELECT 1; SELECT 2', undefined],
+    ['DELETE FROM orders WHERE id = 1; SELECT 1', unchecked],
+    // With backslash escapes off, the string ends early and the WHERE is real; with them on, it is inside the string.
+    ["UPDATE orders SET note = 'a\\' WHERE id = 1 -- '", unchecked],
+  ]);
+  for (const dialect of ['mysql', 'mariadb'] as const) check(dialect, [
+    ['UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.fee = 5', updateAll],
+    ['UPDATE orders o, customers c SET o.fee = 5 WHERE c.id = o.customer_id', undefined],
+    ['DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id', deleteAll],
+    ['DELETE FROM o USING orders o JOIN customers c WHERE c.id = o.customer_id', undefined],
+    ['INSERT INTO orders VALUES (1) ON DUPLICATE KEY UPDATE fee = 5', undefined],
+    ['DROP TEMPORARY TABLE IF EXISTS scratch', undefined], ['ANALYZE DELETE FROM orders', deleteAll],
+    ['/*!50000 DROP TABLE orders */', unchecked], ['SELECT /*! SQL_NO_CACHE */ 1', undefined],
+  ]);
+  check('postgres', [
+    ['UPDATE orders SET fee = f.fee FROM fees f', updateAll], ['UPDATE orders SET fee = f.fee FROM fees f WHERE f.id = orders.fee_id', undefined],
+    ['DELETE FROM orders USING old', deleteAll], ['DELETE FROM orders USING old WHERE old.id = orders.id', undefined],
+    ['WITH gone AS (DELETE FROM orders RETURNING *) SELECT * FROM gone WHERE id = 1', deleteAll],
+    ['WITH gone AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT * FROM gone', undefined],
+    ['INSERT INTO orders VALUES (1) ON CONFLICT (id) DO UPDATE SET fee = 5', undefined],
+    ['EXPLAIN (ANALYZE) UPDATE orders SET fee = 5', updateAll], ['DROP TABLE pg_temp.scratch', drop],
+  ]);
 });
 
 test('production reviews optimizer hints while ordinary SQL comments remain harmless', () => {

@@ -10,6 +10,7 @@ import { open, schemas, tables, columns, columnNames, tableNames, primaryKey, ed
 import { cancelPostgres, postgresOptions } from './postgres-connection.ts';
 import { mysqlCancellationApproval } from './operation-target.ts';
 import { readCa } from './private-ca.ts';
+import { capMySqlLockWait, prepareMySqlGridWait } from './drivers.ts';
 import type { ConnConfig, Driver } from './drivers.ts';
 import { buildEdits, editableRelation, isCompleteStatementSelection, splitForExecution } from './sql.ts';
 import type { Changes, EditTarget } from './sql.ts';
@@ -204,10 +205,12 @@ END`);
       await d.query(`ALTER TABLE ${fixture} ADD CONSTRAINT ${q(defaultForeignKey)} FOREIGN KEY (customer_id_default) REFERENCES ${q(cfg.schema)}.customer (id)`);
       assert.deepEqual((await d.tableObjects(cfg.schema, table, 'foreignKeys')).sort(), [defaultForeignKey, foreignKey].sort());
       assert.deepEqual(await d.tableObjects(cfg.schema, table, 'triggers'), [trigger]);
+      // MySQL 5.7 has no invisible indexes.
+      const mysql57 = e === 'mysql' && String((await d.query('SELECT VERSION()')).rows[0][0]).startsWith('5.7.');
       assert.deepEqual(await d.tableObjectDetails(cfg.schema, table, 'indexes', index), [
         { label: 'Type', value: 'BTREE' },
         { label: 'Unique', value: 'No' },
-        ...(e === 'mysql' ? [{ label: 'Visible', value: 'Yes' }] : e === 'mariadb' ? [{ label: 'Ignored', value: 'No' }] : []),
+        ...(e === 'mysql' && !mysql57 ? [{ label: 'Visible', value: 'Yes' }] : e === 'mariadb' ? [{ label: 'Ignored', value: 'No' }] : []),
         { label: 'Columns', value: 'customer_id, id' },
       ]);
       assert.deepEqual(await d.tableObjectDetails(cfg.schema, table, 'foreignKeys', foreignKey), [
@@ -722,7 +725,8 @@ END`);
       // so reading all 200 rows takes 20 seconds.
       if (e !== 'postgres') for (const sql of ['DROP VIEW IF EXISTS limit_probe', 'DROP TABLE IF EXISTS limit_probe_rows',
         'CREATE TABLE limit_probe_rows (n INT PRIMARY KEY)',
-        'INSERT INTO limit_probe_rows SELECT ROW_NUMBER() OVER () FROM information_schema.columns LIMIT 200',
+        // MySQL 5.7 has no window functions.
+        'INSERT INTO limit_probe_rows SELECT @limit_n := @limit_n + 1 FROM information_schema.columns, (SELECT @limit_n := 0) seed LIMIT 200',
         "CREATE VIEW limit_probe AS SELECT n, REPEAT('x', 20000) AS pad FROM limit_probe_rows WHERE SLEEP(0.1) = 0"]) await victim.query(sql);
       await victim.query(e === 'postgres' ? 'BEGIN' : 'START TRANSACTION');
       await victim.query("UPDATE customer SET note = 'in flight' WHERE id = 1");
@@ -730,13 +734,22 @@ END`);
       if (e === 'postgres') await victim.query('CREATE TEMP VIEW limit_probe AS SELECT 1 / (n - 50) AS n FROM generate_series(1, 100) n');
       const started = Date.now();
       const r = await victim.query('SELECT * FROM limit_probe', undefined, undefined, 10, true, Infinity, undefined, connect);
-      assert.deepEqual([r.rows.length, r.truncated], [10, true]);
+      assert.deepEqual([r.rows.length, r.truncated, r.drained], [10, true, undefined]);
       assert.ok(Date.now() - started < 10_000, 'the server should stop long before the read ends');
       if (e !== 'postgres') {
         // Without a verified helper the read runs to the end: the limit never closes the session.
         const unverified = await victim.query('SELECT * FROM limit_probe_rows', undefined, undefined, 10, true, Infinity, undefined,
           () => Promise.reject(new Error('no helper')));
-        assert.deepEqual([unverified.rows.length, unverified.truncated], [10, true]);
+        assert.deepEqual([unverified.rows.length, unverified.truncated, unverified.drained], [10, true, true]);
+        // A profile without the verified route never asks for a helper, and the result says the server sent every row.
+        const unrouted = await open(cfg, cfg.password);
+        try {
+          await unrouted.setSchema(cfg.schema);
+          let helpers = 0;
+          const drained = await unrouted.query('SELECT * FROM limit_probe_rows', undefined, undefined, 10, true, Infinity, undefined,
+            () => { helpers++; return connect(); });
+          assert.deepEqual([drained.rows.length, drained.truncated, drained.drained, helpers], [10, true, true, 0]);
+        } finally { await unrouted.close(); }
       }
       assert.equal(await status(victim), 'active');
       assert.deepEqual((await victim.query('SELECT note FROM customer WHERE id = 1')).rows, [['in flight']]);
@@ -805,19 +818,26 @@ END`);
     await victim.close();
   });
 
-  // MariaDB's default max_allowed_packet of 16 MB cannot send a row over the limit; MySQL 8 defaults to 64 MB.
-  if (e === 'mysql') test('MySQL closes the session on a row packet over the 16 MiB wire limit', async () => {
+  // Both servers' default max_allowed_packet (MariaDB 16 MiB, MySQL 8 64 MiB) can send these rows.
+  if (e !== 'postgres') test(`${e}: a row over the wire limit is skipped, keeping the session and its transaction`, async () => {
     let lost = 0;
     const victim = await open(cfg, cfg.password, () => { lost++; });
     try {
-      assert.equal((await victim.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).rows[0][1] !== '', Boolean(mysqlCa));
-      // A one-column text row costs a 4-byte length prefix, so this row packet is exactly 16 MiB.
-      assert.equal(String((await victim.query("SELECT REPEAT('x', 16777212)")).rows[0][0]).length, 16777212);
+      assert.equal((await victim.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).rows[0][1] !== '', Boolean(cfg.ssl));
+      // A one-column text row costs a 4-byte length prefix, so this row fills one physical packet (16 MiB - 2 bytes).
+      assert.equal(String((await victim.query("SELECT REPEAT('x', 16777210)")).rows[0][0]).length, 16777210);
       await victim.query('START TRANSACTION');
-      await assert.rejects(victim.query("SELECT REPEAT('x', 16777213)"), /^Error: A MySQL packet exceeds the 16 MiB wire limit\. The SQL session was closed\.$/);
-      await assert.rejects(victim.query('SELECT 1'), /closed/i);
-      await new Promise(r => setTimeout(r, 100));
-      assert.equal(lost, 1);
+      await victim.query('SET @kept = 1');
+      const big = "SELECT 'a' UNION ALL SELECT REPEAT('x', ?) UNION ALL SELECT 'c'";
+      for (const r of [await victim.query(big, [16777211]), await victim.queryBound!(big, [16777211])]) {
+        assert.deepEqual(r.rows, [['a']], 'the row after the skipped one is discarded too');
+        assert.equal(r.truncated, true);
+        assert.equal(r.wireLimitReached, true);
+      }
+      assert.deepEqual((await victim.query('SELECT @kept')).rows, [['1']]);
+      assert.equal(await victim.transactionStatus(), 'active');
+      await victim.query('ROLLBACK');
+      assert.equal(lost, 0);
     } finally {
       await victim.close();
     }
@@ -843,6 +863,22 @@ END`);
       await assert.rejects(c.verifySessionCharset!(metadata), /requires utf8mb4/);
     } finally {
       await Promise.all([c.close(), metadata.close()]);
+    }
+  });
+
+  // A confirmation without Performance Schema shows this name, so it must not depend on the session's result encoding.
+  if (e !== 'postgres') test(`${e}: the session reads its own database name exactly in any result character set`, async () => {
+    const c = await connect();
+    const database = `shop_ü_日本_${randomUUID().slice(0, 8)}`;
+    try {
+      await c.query(`CREATE DATABASE ${c.quoteId(database)}`);
+      await c.setSchema(database);
+      await c.query('SET character_set_results = latin1');
+      assert.notEqual((await c.query('SELECT DATABASE()')).rows[0][0], database);
+      assert.equal(await c.currentSchema(), database);
+    } finally {
+      await c.query(`DROP DATABASE IF EXISTS ${c.quoteId(database)}`);
+      await c.close();
     }
   });
 
@@ -956,9 +992,10 @@ END`);
       await applyEdits(d, insert('2'), undefined, t, true);
       assert.deepEqual((await peer.query(`SELECT id FROM ${name} ORDER BY id`)).rows, [[1], [2]]);
       await d.query(`DELETE FROM ${name} WHERE id = 2`);
-      await peer.query(`ALTER TABLE ${name} RENAME COLUMN note TO memo`);
+      // CHANGE COLUMN rather than RENAME COLUMN, which MySQL 5.7 lacks.
+      await peer.query(`ALTER TABLE ${name} CHANGE COLUMN note memo INT`);
       await assert.rejects(applyEdits(d, insert('3'), undefined, t, true), /changed since the query ran/i);
-      await peer.query(`ALTER TABLE ${name} RENAME COLUMN memo TO note`);
+      await peer.query(`ALTER TABLE ${name} CHANGE COLUMN memo note INT`);
       await assert.rejects(applyEdits(d, insert('3'), undefined, t, true), /changed since the query ran/i);
       await peer.query(`RENAME TABLE ${name} TO ${old}`);
       await peer.query(`CREATE TABLE ${name} LIKE ${old}`);
@@ -1323,6 +1360,39 @@ END`);
       await Promise.all([c.close(), holder.close()]);
       await observer.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
       await observer.close();
+    }
+  });
+
+  if (e !== 'postgres') test(`${e}: a SQL session's metadata-lock wait is capped, keeps a shorter wait, and composes with grid Apply`, async () => {
+    const c = await connect();
+    const holder = await connect();
+    const table = c.quoteId(cfg.schema) + '.' + c.quoteId('lock_wait_cap_' + randomUUID().replaceAll('-', ''));
+    const wait = async () => String((await c.query("SHOW SESSION VARIABLES LIKE 'lock_wait_timeout'")).rows[0][1]);
+    try {
+      await Promise.all([c.setSchema(cfg.schema), holder.setSchema(cfg.schema)]);
+      await c.query(`CREATE TABLE ${table} (id INT PRIMARY KEY) ENGINE=InnoDB`);
+      const server = await wait();
+      assert.ok(Number(server) > 60, `the fixture server waits ${server} seconds for a metadata lock`);
+      await capMySqlLockWait(c, 0);
+      assert.equal(await wait(), server);
+      await capMySqlLockWait(c, 30);
+      assert.equal(await wait(), '30');
+      const restore = await prepareMySqlGridWait(c);
+      assert.equal(await wait(), '5');
+      await restore();
+      assert.equal(await wait(), '30');
+      await c.query('SET SESSION lock_wait_timeout = 2');
+      await capMySqlLockWait(c, 30);
+      assert.equal(await wait(), '2');
+      await holder.query('START TRANSACTION');
+      await holder.query(`SELECT * FROM ${table}`);
+      const started = Date.now();
+      await assert.rejects(c.query(`ALTER TABLE ${table} ADD COLUMN extra INT`), (error: { errno?: number }) => error.errno === 1205);
+      assert.ok(Date.now() - started < 10_000, 'the DDL gives up after the capped wait');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      await c.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+      await Promise.all([c.close(), holder.close()]);
     }
   });
 

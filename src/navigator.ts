@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
-import { open, queryCommand, schemas, tables, columns } from './drivers.ts';
+import { open, queryCommand, schemas, tables, columns, capMySqlLockWait } from './drivers.ts';
 import type { ConnConfig, Driver, Column, ObjectDetail, TableObjectKind } from './drivers.ts';
 import { triggerSqlPreview } from './sql.ts';
-import { credentialTarget, displayLabel, displayName, displaySql, effectiveSsl, endpointTarget, postgresIsolationApproval, hasPostgresSessionAffinity, hasMySqlCancellationRoute, mysqlCancellationApproval, localEndpoint, postgresAffinityRequired, requireBoundPostgresSchema,
+import { credentialTarget, displayLabel, displayName, displaySql, effectiveSsl, endpointTarget, postgresIsolationApproval, hasPostgresSessionAffinity, hasMySqlCancellationRoute, mysqlCancellationApproval, hasMySqlCancellationChoice, mysqlCloseOnStopChoice, localEndpoint, postgresAffinityRequired, requireBoundPostgresSchema,
   requireApprovedTransport, sameRetainedTarget, sameTarget } from './operation-target.ts';
 import { ProfileStore, profileConflict, profilePublicationUncertain } from './profile-store.ts';
 import { readCa } from './private-ca.ts';
@@ -56,6 +56,12 @@ function waitForSession<T>(promise: Promise<T>, signal?: AbortSignal, onStop?: (
     });
   });
 }
+
+// An invalid setting keeps the default cap rather than lifting it.
+export const lockWaitSeconds = () => {
+  const seconds = vscode.workspace.getConfiguration('dbClient').get<number>('lockWaitTimeout', 10);
+  return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : 10;
+};
 
 /** Saved connections, their passwords (SecretStorage) and their open sessions. */
 // VS Code's experimental system certificates add every OS root to a TLS connection that passes no `ca` of its own.
@@ -249,6 +255,7 @@ export class Connections {
       let schema: string | undefined;
       const lost = () => this.drop(cfg.id, mine, true);
       const driver = this.openSession(cfg, lost, signal, async d => {
+        await capMySqlLockWait(d, lockWaitSeconds());
         if (!postgresAffinityRequired(this.checkConfig(cfg))) schema = await d.currentSchema().catch(() => undefined);
       });
       const mine: Session = { cfg, driver, connected: false };
@@ -310,6 +317,7 @@ export class Connections {
     };
     const session = this.openSession(cfg, forget, signal, async d => {
       requireBoundPostgresSchema(this.checkConfig(cfg));
+      await capMySqlLockWait(d, lockWaitSeconds());
       await d.setSchema(schema);
     });
     this.querySessions.set(scope, session);
@@ -702,7 +710,7 @@ export class Connections {
       const next = cfg && {
         ...cfg, profileRevision: revision, targetRevision: replacement ? revision : saved?.targetRevision,
         postgresSessionAffinity: hasPostgresSessionAffinity(cfg) ? cfg.postgresSessionAffinity : undefined,
-        mysqlCancellationRoute: hasMySqlCancellationRoute(cfg) ? cfg.mysqlCancellationRoute : undefined,
+        mysqlCancellationRoute: hasMySqlCancellationChoice(cfg) ? cfg.mysqlCancellationRoute : undefined,
         passwordKey: credentialsChanged ? randomUUID() : saved?.passwordKey,
       };
       if (saved && (!next || credentialsChanged)) {
@@ -957,17 +965,19 @@ function connectionFields(draft: ConnectionDraft, old?: ConnConfig) {
         return true;
       },
     }] : [{
-      label: 'Query cancellation', description: hasMySqlCancellationRoute(cfg) ? 'Verified cancellation routing' : 'Close this session only',
+      label: 'Query cancellation', description: hasMySqlCancellationRoute(cfg) ? 'Verified cancellation routing' : hasMySqlCancellationChoice(cfg) ? 'Close this session only' : 'Choose a setting',
       async edit() {
         const choices = [
-          { label: 'Close this session only', description: 'Stop closes the connection. A running statement may finish, and result limits drain remaining rows.', verified: false },
-          { label: 'Verified cancellation routing', description: 'The session check and KILL always reach the intended backend.', verified: true },
+          { label: 'Close this session only', description: 'Stop closes the connection',
+            detail: 'The server may still finish, and commit, the running statement; an open transaction is rolled back. Reads past the row limit run to the end on the server.', verified: false },
+          { label: 'Verified cancellation routing', description: 'Stop runs KILL QUERY',
+            detail: 'A second session confirms it reached this session, then stops the statement; the session and its transaction stay open. Simple reads stop at the row limit. If the check fails, Stop closes the connection.', verified: true },
         ];
         if (hasMySqlCancellationRoute(cfg)) choices.reverse();
-        const pick = await vscode.window.showQuickPick(choices, { title: 'MySQL and MariaDB query cancellation',
+        const pick = await vscode.window.showQuickPick(choices, { title: 'MySQL and MariaDB query cancellation: what should Stop do?',
           placeHolder: 'Choose Verified only for a direct backend or a proxy whose routing you have verified. Recheck after proxy changes.', ignoreFocusOut: true });
         if (!pick) return false;
-        cfg.mysqlCancellationRoute = pick.verified ? mysqlCancellationApproval(cfg) : undefined;
+        cfg.mysqlCancellationRoute = pick.verified ? mysqlCancellationApproval(cfg) : mysqlCloseOnStopChoice(cfg);
         return true;
       },
     }]),
@@ -1031,9 +1041,11 @@ export async function reviseConnection(draft: ConnectionDraft, old?: ConnConfig)
       ...fields,
     ], { placeHolder: 'Select a setting to edit or retry the connection', ignoreFocusOut: true });
     if (!field) return false;
-    // A changed target needs its own Production choice before Retry can test it.
+    // A changed target needs its own Stop and Production choices before Retry can test it.
     if (!field.edit) {
-      if (typeof cfg.production === 'boolean' || await fields.find(f => f.label === 'Production')!.edit()) return true;
+      const cancellation = fields.find(f => f.label === 'Query cancellation');
+      if ((!cancellation || hasMySqlCancellationChoice(cfg) || await cancellation.edit()) &&
+        (typeof cfg.production === 'boolean' || await fields.find(f => f.label === 'Production')!.edit())) return true;
       continue;
     }
     const target = credentialTarget(cfg);

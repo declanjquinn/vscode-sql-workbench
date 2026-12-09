@@ -7,7 +7,7 @@ import type { Connection as CoreConnection, FieldPacket } from 'mysql2';
 import pg from 'pg';
 import { incompleteDeleteProjection, isTransactionControl, postgresEncodingCommand, readsOnly } from './sql.ts';
 import type { Dialect, Edit, EditTarget } from './sql.ts';
-import { limitMySqlPackets } from './mysql-packet-limit.ts';
+import { limitMySqlPackets, wireLimitedResults } from './mysql-packet-limit.ts';
 import { cancelPostgres, limitPostgresMessages, postgresOptions, postgresWireConnection, resolvedPostgresTransport } from './postgres-connection.ts';
 import { effectiveSsl, hasMySqlCancellationRoute, requireApprovedTransport } from './operation-target.ts';
 import { approvedCa } from './private-ca.ts';
@@ -24,7 +24,7 @@ export interface ConnConfig {
   caFingerprint?: string;
   /** Endpoint identity for a PostgreSQL connection the operator verified is session-affine. */
   postgresSessionAffinity?: string;
-  /** Endpoint identity for a MySQL/MariaDB connection verified for helper-based cancellation. */
+  /** Endpoint identity for a MySQL/MariaDB connection verified for helper-based cancellation, or the explicit choice to close the session on Stop. */
   mysqlCancellationRoute?: string;
   /** Ask before running statements that can change data, and mark the status bar. */
   production?: boolean;
@@ -37,6 +37,10 @@ export interface ConnConfig {
 export interface Result {
   fields: string[]; raw: unknown[]; rows: unknown[][]; affected?: number; truncated?: boolean; serverStatus?: number; warnings?: number;
   retainedBytes?: number; byteLimitReached?: boolean;
+  /** Rows past the limit were discarded only after the server sent them all (MySQL/MariaDB without a server-side stop). */
+  drained?: boolean;
+  /** A MySQL row too large for one protocol packet was skipped unread; later rows were discarded. */
+  wireLimitReached?: boolean;
   multipleResults?: boolean;
   /** The first PostgreSQL WARNING text: PostgreSQL has no SHOW WARNINGS. */
   warning?: string;
@@ -392,7 +396,8 @@ class MySql implements Driver {
           warnings = Math.max(warnings, row?.warningStatus ?? 0);
           return;
         }
-        if (sets !== 1) return;
+        // Rows after one skipped at the wire would leave a gap in what is shown as a prefix.
+        if (sets !== 1 || wireLimitedResults.has(q)) return;
         onFetch?.();
         onFetch = undefined;
         retained.add(row);
@@ -418,8 +423,11 @@ class MySql implements Driver {
           }
           result.rows = retained.rows;
           result.truncated = retained.truncated;
+          if (!retained.truncated && wireLimitedResults.has(q)) result.truncated = result.wireLimitReached = true;
           result.retainedBytes = retained.retainedBytes;
           if (retained.byteLimitReached) result.byteLimitReached = true;
+          // Only an interrupted read (ER_QUERY_INTERRUPTED) stopped the server early.
+          if (retained.truncated && !failure) result.drained = true;
         } else {
           result.affected = header?.affectedRows;
           if (/\bchanged:/i.test(header?.info ?? '')) result.changed = header!.changedRows;
@@ -504,7 +512,12 @@ class MySql implements Driver {
     }
   }
   async setSchema(name: string) { await queryCommand(this, 'USE ' + this.quoteId(name)); }
-  async currentSchema() { return ((await fixedQuery(this, 'SELECT DATABASE()', 1, 1)).rows[0]?.[0] ?? undefined) as string | undefined; }
+  async currentSchema() {
+    // As bytes, so a session whose result character set cannot represent the name does not show it with `?`.
+    const name = (await fixedQuery(this, 'SELECT CAST(DATABASE() AS BINARY)', 1, 1)).rows[0]?.[0];
+    if (Buffer.isBuffer(name)) return name.toString('utf8');
+    if (name != null) throw new ConnectionActionError('Unexpected response to an internal SQL check.');
+  }
   async transactionStatus(): Promise<'idle' | 'active' | 'failed'> {
     // The protocol status distinguishes an open transaction from autocommit=0 before any table access.
     const r = await queryCommand(this, 'DO 0');
@@ -1425,6 +1438,15 @@ export async function prepareMySqlGridWait(d: Driver): Promise<MySqlGridWaitRest
   };
 }
 
+/** Before any user SQL, cap a SQL session's metadata-lock wait (a year by default on MySQL) unless the server already waits less.
+ * A queued DDL blocks every later query on its table. The user can still SET SESSION lock_wait_timeout; 0 keeps the server value. */
+export async function capMySqlLockWait(d: Driver, seconds: number) {
+  if (d.engine === 'postgres' || !seconds) return;
+  const raw = (await readSettings(d, "SHOW SESSION VARIABLES WHERE Variable_name = 'lock_wait_timeout'", ['lock_wait_timeout'])).get('lock_wait_timeout');
+  if (raw === undefined || !/^\d+$/.test(raw)) throw new Error('Could not verify the MySQL/MariaDB lock wait limit. Set dbClient.lockWaitTimeout to 0 to keep the server value.');
+  if (Number(raw) > seconds) await queryCommand(d, `SET SESSION lock_wait_timeout = ${seconds}`);
+}
+
 async function preparePostgresGridWait(d: Driver, deadlineMillis: number, savepoint?: string) {
   const settings = await readSettings(d, `SELECT name, setting FROM pg_catalog.pg_settings
     WHERE name OPERATOR(pg_catalog.=) ANY (ARRAY['lock_timeout', 'statement_timeout']::pg_catalog.text[])`, postgresWaitNames);
@@ -1677,19 +1699,26 @@ export const canIdentifyMySqlTable = ({ schema, table }: EditTable): boolean =>
 async function mysqlTableId(d: Driver, table: EditTable): Promise<string | undefined> {
   // InnoDB encodes some identifier bytes and stores a separate entry for each partition.
   if (!canIdentifyMySqlTable(table)) return;
-  const dictionary = d.engine === 'mariadb' ? 'INNODB_SYS_TABLES' : 'INNODB_TABLES';
-  const { rows } = await fixedQuery(d, `
-    SELECT CAST(TABLE_ID AS CHAR) FROM information_schema.${dictionary} WHERE BINARY NAME = ?`,
-    1, 1, [`${table.schema}/${table.table}`]);
+  const { rows } = await innodbDictionary(d, prefix => fixedQuery(d, `
+    SELECT CAST(TABLE_ID AS CHAR) FROM information_schema.${prefix}TABLES WHERE BINARY NAME = ?`,
+    1, 1, [`${table.schema}/${table.table}`]));
   const id = rows[0]?.[0];
   if (rows.length === 1 && typeof id === 'string' && /^[1-9]\d*$/.test(id)) return id;
 }
 
 async function mysqlGridColumns(d: Driver, id: string): Promise<ReadonlyMap<string, string>> {
-  const dictionary = d.engine === 'mariadb' ? 'INNODB_SYS_COLUMNS' : 'INNODB_COLUMNS';
-  const { rows } = await metadataQuery(d,
-    `SELECT NAME, POS, MTYPE, PRTYPE, LEN FROM information_schema.${dictionary} WHERE TABLE_ID = CAST(? AS UNSIGNED)`, [id]);
+  const { rows } = await innodbDictionary(d, prefix => metadataQuery(d,
+    `SELECT NAME, POS, MTYPE, PRTYPE, LEN FROM information_schema.${prefix}COLUMNS WHERE TABLE_ID = CAST(? AS UNSIGNED)`, [id]));
   return new Map(rows.map(([name, ...signature]) => [String(name), JSON.stringify(signature)]));
+}
+
+// MySQL 5.7 still names the InnoDB dictionary tables INNODB_SYS_*, as MariaDB does.
+function innodbDictionary(d: Driver, query: (prefix: string) => Promise<Result>): Promise<Result> {
+  if (d.engine === 'mariadb') return query('INNODB_SYS_');
+  return query('INNODB_').catch(error => {
+    if ((error as { errno?: number })?.errno !== 1109) throw error; // ER_UNKNOWN_TABLE
+    return query('INNODB_SYS_');
+  });
 }
 
 // MySQL and MariaDB can filter metadata by privilege. Check for an explicit grant over the whole table.

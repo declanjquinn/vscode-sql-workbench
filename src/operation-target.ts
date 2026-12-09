@@ -54,6 +54,10 @@ export const endpointTarget = (cfg: ConnConfig) => JSON.stringify([credentialTar
 export const mysqlCancellationApproval = (cfg: ConnConfig) => JSON.stringify(['session-bound-cancellation', endpointTarget(cfg)]);
 export const hasMySqlCancellationRoute = (cfg: ConnConfig) =>
   (cfg.engine === 'mysql' || cfg.engine === 'mariadb') && cfg.mysqlCancellationRoute === mysqlCancellationApproval(cfg);
+// Closing the session on Stop is also a recorded choice for one endpoint, so no profile reaches it by default.
+export const mysqlCloseOnStopChoice = (cfg: ConnConfig) => JSON.stringify(['close-session', endpointTarget(cfg)]);
+export const hasMySqlCancellationChoice = (cfg: ConnConfig) =>
+  hasMySqlCancellationRoute(cfg) || cfg.mysqlCancellationRoute === mysqlCloseOnStopChoice(cfg);
 
 // The original endpoint fingerprint attested only to pinning, without checking what happens on reuse.
 export const postgresIsolationApproval = (cfg: ConnConfig) => JSON.stringify(['isolated-session', endpointTarget(cfg)]);

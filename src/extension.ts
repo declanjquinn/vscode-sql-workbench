@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { Connections, Navigator, ObjectInfo, promptConnection, reviseConnection, errText, connectionErrorText } from './navigator.ts';
+import { Connections, Navigator, ObjectInfo, promptConnection, reviseConnection, errText, connectionErrorText, lockWaitSeconds } from './navigator.ts';
 import type { Node, QueryScope } from './navigator.ts';
 import { ConnectionActionError } from './connection-error.ts';
 import { unverifiedStorageUri } from './private-file.ts';
@@ -15,10 +15,10 @@ import { schemas, tables, columns, columnNames, tableNames, editTarget, applyEdi
   statementCompletionUnknown, currentCatalogSnapshot, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from './drivers.ts';
 import type { Column, ConnConfig, Driver, ObjectDetail, Result } from './drivers.ts';
 import { splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, endsPostgresTransaction, postgresEncodingCommand, readsOnly, setsSession, requiresPostgresSessionAffinity,
-  requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers } from './sql.ts';
+  requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
 import type { EditTarget, QueryMarker } from './sql.ts';
 import { connectionTarget, endpointTarget, hasPostgresSessionAffinity, matchesQueryBinding, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
-  canRollbackPostgresSession, postgresIsolationRequired, requirePostgresUserStatement, commandMessage, displayLabel, displayName, displaySql, hasHiddenNameChars, mysqlGridProofRequired } from './operation-target.ts';
+  canRollbackPostgresSession, postgresIsolationRequired, requirePostgresUserStatement, commandMessage, displayLabel, displayName, displaySql, hasHiddenNameChars, mysqlGridProofRequired, hasMySqlCancellationChoice } from './operation-target.ts';
 import { resultBudgetBytes, resultBudgetLabel } from './result-budget.ts';
 import { containsCredentialSql } from './query-history.ts';
 import { UsedSessionStore } from './used-session-store.ts';
@@ -37,7 +37,7 @@ interface Live {
   tablePreview?: TablePreview; source?: ResultSource; retainedBytes: number; historySensitive?: boolean; privateGrid?: boolean;
 }
 type RunningOperation = { driver: Driver; cfg: ConnConfig; cancel?: Promise<void>; auxiliary: boolean };
-interface Execution { stop: AbortController; operation?: RunningOperation; readonly stopped: boolean }
+interface Execution { stop: AbortController; operation?: RunningOperation; readonly stopped: boolean; mysqlSchemaOnSession?: boolean }
 type StatementApproval = { profile: ConnConfig; database?: string; implicitCommit?: boolean; productionAtStart?: boolean; verify?: () => Promise<void> };
 class StatementDispatchError extends Error {
   readonly notices: HistoryNotices;
@@ -78,6 +78,8 @@ const targetCheckFailure = 'Could not verify the current PostgreSQL database or 
 const partialEffectsCheckFailure = 'Could not check for earlier statements with possible partial effects. Check what changed before retrying a write.';
 const resultSessionEnded = 'The SQL session ended. Run the query again before editing.';
 const implicitCommitWarning = 'This statement may implicitly commit earlier uncommitted work, even if the statement fails.';
+const mysqlSchemaOnSessionNotice = 'Performance Schema cannot show this SQL session to another connection, so its database was read on the session itself. ' +
+  'The previous statement\'s ROW_COUNT() and FOUND_ROWS(), and on MySQL its warnings, are no longer available.';
 const productionGridLimit = 12;
 const postgresProbeMaxBytes = 64 * 1024;
 const partialEffectsStatement = (sql: string) => /^\s*(call|do|begin|if|case|loop|while|repeat|for|declare|execute|exec)\b/i.test(
@@ -146,6 +148,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     void Promise.resolve().then(() => sqlStorage.update(queryBindingsKey, {})).catch(() => {});
   }
   const closedQuerySessions = new Map<string, string>();
+  const stopNotices = new Set<string>();
   const postgresSessions = new WeakMap<Driver, { database: string; backend: string }>();
   async function observedPostgresSession(cfg: ConnConfig, driver: Driver, probe = driver) {
     const target = await observePostgresTarget(probe);
@@ -578,9 +581,11 @@ export function activate(ctx: vscode.ExtensionContext) {
       }
     }
     if (sessionWarning && !(await confirm(`${displayName(r.cfg.name)} cannot verify its SQL sessions. Save anyway?`, 'Save Anyway',
-      `Production confirmations need the login to read its own sessions' dbclient_session attribute in performance_schema.session_account_connect_attrs. ` +
-      'Until it can, every production statement that needs a confirmation is refused, including Select Rows, ' +
-      'and Stop closes the connection instead of running KILL QUERY, so a running statement may still commit. ' +
+      `This login cannot read its own sessions' dbclient_session attribute in performance_schema.session_account_connect_attrs. ` +
+      'Until it can, each production confirmation, including Select Rows, reads the current database on the SQL session itself, ' +
+      'which discards the previous statement\'s ROW_COUNT(), FOUND_ROWS() and, on MySQL, its warnings. ' +
+      'Stop closes the connection instead of running KILL QUERY, so a running statement may still commit; ' +
+      'SQL with non-ASCII text is refused; and result grids are read-only. ' +
       'Ask your DBA to enable Performance Schema and allow this login to read the PROCESSLIST_ID, ATTR_NAME and ATTR_VALUE ' +
       'columns of performance_schema.session_account_connect_attrs.'))) return;
     const previousEffective = old && conns.list().find(cfg => cfg.id === old.id);
@@ -802,12 +807,22 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
   }
 
-  async function effectiveSchema(job: Execution, cfg: ConnConfig, driver: Driver, sensitive?: boolean) {
+  /** `confirming`: the caller's confirmation discloses a MySQL read on the SQL session itself. */
+  async function effectiveSchema(job: Execution, cfg: ConnConfig, driver: Driver, sensitive?: boolean, confirming = false) {
     if (cfg.engine === 'postgres') return databaseAction(cfg, withRunningDriver(job, cfg, driver, () => driver.currentSchema()),
       'Could not verify the current PostgreSQL schema. Check the connection before trying again.', job.stop.signal, sensitive);
-    // A SELECT on the SQL session would overwrite the user's MySQL diagnostics and ROW_COUNT().
+    // A SELECT on the SQL session would overwrite the user's MySQL diagnostics and ROW_COUNT(), so only a confirmation that says so reads there.
+    const onSession = () => databaseAction(cfg, withRunningDriver(job, cfg, driver, () => driver.currentSchema()),
+      'Could not read the current database on the SQL session. Check the connection before trying again.', job.stop.signal, sensitive);
+    if (confirming && job.mysqlSchemaOnSession) return onSession();
     if (!driver.schemaForConfirmation) throw new Error('The driver cannot verify the current database.');
-    return catalogRequest(cfg, metadata => driver.schemaForConfirmation!(metadata), job.stop.signal, sensitive);
+    return catalogRequest(cfg, metadata => driver.schemaForConfirmation!(metadata), job.stop.signal, sensitive).catch(error => {
+      if (!confirming) throw error;
+      job.stop.signal.throwIfAborted();
+      // Without a Performance Schema view of the session, later confirmations in this run read it the same way.
+      job.mysqlSchemaOnSession = true;
+      return onSession();
+    });
   }
 
   async function approveAfterRollback(driver: Driver) {
@@ -838,7 +853,8 @@ export function activate(ctx: vscode.ExtensionContext) {
     requirePostgresUserStatement(profile, sql);
     const recovery = mysqlRecoveryStatement(sql, cfg.engine);
     const inspection = cfg.engine !== 'postgres' && readsOnly(sql, cfg.engine);
-    const needsConfirmation = profile.production ? requiresProductionConfirmation(sql, cfg.engine) : rerun && !readsOnly(sql, cfg.engine);
+    const risk = highRiskReason(sql, cfg.engine);
+    const needsConfirmation = profile.production ? requiresProductionConfirmation(sql, cfg.engine) : !!risk || rerun && !readsOnly(sql, cfg.engine);
     let previous: ReturnType<typeof pendingPartialWrite>;
     let partialCheckFailed = false;
     if (!recovery && (!inspection || needsConfirmation || transactionRollbackNotice(d))) {
@@ -856,7 +872,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     const sessionSetting = cfg.engine === 'postgres' && requiresPostgresSessionAffinity(sql);
     // A query before SET TRANSACTION can establish a snapshot. An aborted transaction only accepts recovery commands.
     const control = cfg.engine === 'postgres' ? isTransactionControl(sql, cfg.engine) : recovery === 'rollback';
-    const readTarget = async () => {
+    const readTarget = async (first = false) => {
       const profile = conns.currentProfile(cfg);
       requirePostgresUserStatement(profile, sql);
       if (control) {
@@ -896,22 +912,24 @@ export function activate(ctx: vscode.ExtensionContext) {
         return { profile: current, database, identity: JSON.stringify({ ...target, backend: pinned ? target.backend : undefined, affinity: hasPostgresSessionAffinity(current) }),
           label: targetLabel(current, target.schema, 'statement', database, target) + '\nSearch path · ' + lookupOrder + owner };
       }
-      const schema = await effectiveSchema(job, cfg, d, sensitive);
+      // The recheck reads where the confirmed read did, so it never starts an undisclosed read on the SQL session.
+      const schema = await effectiveSchema(job, cfg, d, sensitive, first || job.mysqlSchemaOnSession);
       await rememberSchema(cfg, scope, schema);
       const current = conns.currentProfile(cfg);
       const owner = !scope && (transactionEnd(sql, cfg.engine) || sharedTransactionOwners.has(d))
         ? `\n${transactionOwnerText(d, ownerDocument)}` : '';
-      return { profile: current, identity: schema, label: targetLabel(current, schema, 'statement', undefined, {}) + owner };
+      return { profile: current, identity: schema, label: targetLabel(current, schema, 'statement', undefined, {}) + owner, onSession: job.mysqlSchemaOnSession };
     };
-    const { label, database, identity, profile: approved } = await readTarget().catch(error => {
+    const { label, database, identity, profile: approved, onSession } = await readTarget(true).catch(error => {
       if (error instanceof PostgresEncodingError) throw new PostgresEncodingError(encodingPreflightFailure);
       throw error;
     });
-    const question = approved.production ? 'Run this statement on production?' : 'Rerun this statement? It can change data.';
+    const question = approved.production ? 'Run this statement on production?' : rerun ? 'Rerun this statement? It can change data.' : 'Run this statement?';
     const implicitCommit = approved.production && mayImplicitlyCommit(sql, cfg.engine);
     const inspectionNotice = inspection && (previous ? partialEffectsHistory('dml') : partialCheckFailed ? partialEffectsCheckFailure : '');
-    const detail = (inspectionNotice ? inspectionNotice + '\n\n' : '') + (implicitCommit ? implicitCommitWarning + '\n\n' : '') +
-      (sessionSetting ? 'This changes backend session state and can affect subsequent transactions.\n\n' : '') + displaySql(sql);
+    const detail = (inspectionNotice ? inspectionNotice + '\n\n' : '') + (risk ? risk + '\n\n' : '') + (implicitCommit ? implicitCommitWarning + '\n\n' : '') +
+      (sessionSetting ? 'This changes backend session state and can affect subsequent transactions.\n\n' : '') +
+      (onSession ? mysqlSchemaOnSessionNotice + '\n\n' : '') + displaySql(sql);
     if (!(await confirm(question + '\n' + label, rerun ? 'Rerun' : 'Run', detail))) return;
     await conns.assertCurrentSession(cfg, d, scope);
     return { profile: approved, database, implicitCommit, productionAtStart, verify: async () => {
@@ -955,7 +973,8 @@ export function activate(ctx: vscode.ExtensionContext) {
         id: ++gridIds, title, targetLabel: resultLabel(savedProfile(cfg), resultSchema, source, database), fields: r.fields, rows: r.rows.map(row => row.map(show)),
         readOnly: typeof t === 'string' ? t : undefined,
         deleteDisabled: typeof t !== 'string' && !t.canDelete ? incompleteDeleteProjection : undefined,
-        truncation: r.byteLimitReached ? 'Batch data limit reached' : r.truncated ? 'Row limit reached' : undefined,
+        truncation: r.byteLimitReached ? 'Batch data limit reached' : r.wireLimitReached ? 'Row over the 16 MiB wire limit'
+          : r.truncated ? 'Row limit reached' : undefined,
         roCols: r.fields.map((_, c) => binary[c] || r.rows.some(row => Buffer.isBuffer(row[c]))),
       },
     };
@@ -1130,6 +1149,10 @@ export function activate(ctx: vscode.ExtensionContext) {
             const details: string[] = [];
             if (approval.implicitCommit) details.push(implicitCommitHistory);
             if (rollbackNotice) details.push(rollbackNotice);
+            // The same error ends a metadata-lock wait, which SQL Workbench caps, and a row-lock wait.
+            // shortcut: quotes the current setting, not the value this session opened with or a later SET SESSION, record it per session if those diverge in practice.
+            if (lockWaitTimeout && lockWaitSeconds()) details.push(`SQL Workbench limits metadata-lock waits (DDL, LOCK TABLES) to at most ${lockWaitSeconds()} seconds; ` +
+              'row-lock waits follow innodb_lock_wait_timeout. To wait longer, run SET SESSION lock_wait_timeout first or change dbClient.lockWaitTimeout.');
             if (partialEffectsPossible) details.push(partialEffectsHistory(partialEffectsPossible));
             if (outcomeUnknown) {
               const message = `The SQL statement outcome is unknown on ${targetLabel(cfg, undefined, 'database', database)}. Check what committed before running it again.`;
@@ -1188,8 +1211,11 @@ export function activate(ctx: vscode.ExtensionContext) {
       completed = true;
       finishedAt = performance.now();
       if (r.fields.length) {
-        const reason = r.byteLimitReached ? `batch data limit ${resultBudgetLabel}` : `row limit ${rowLimit}`;
+        const reason = r.byteLimitReached ? `batch data limit ${resultBudgetLabel}`
+          : r.wireLimitReached ? 'a row exceeded the 16 MiB wire limit; select large columns with a length cap, such as LEFT(column, 1000000)'
+          : `row limit ${rowLimit}`;
         message = `${r.rows.length} row(s) returned${r.truncated ? `; later rows were discarded (${reason})` : ''}`;
+        if (r.drained) message += ' · The server still sent every row. Add LIMIT to stop the read on the server.';
         if (r.command && r.command !== 'SELECT') message = `${r.command} · ${message}`;
         try { set = await toLive(job, cfg, d, sql, r, title, scope, tablePreview, database ?? r.postgresTable?.database); }
         catch (e) { message += ` · Could not display the result grid: ${errText(e)}`; }
@@ -1397,6 +1423,11 @@ export function activate(ctx: vscode.ExtensionContext) {
         else await recordUsed(usedProfiles, cfg.id, true);
         if (!await reviewSessionRecovery(cfg, scope) || job.stopped) return;
       } catch (e) { if (e !== job.stop.signal.reason) fail(e, `${cfg.name}: `); return; }
+      // A profile saved before Stop was a required choice closes its session. Say so before anyone relies on Stop.
+      if (cfg.engine !== 'postgres' && !hasMySqlCancellationChoice(cfg) && !stopNotices.has(cfg.id)) {
+        stopNotices.add(cfg.id);
+        void vscode.window.showInformationMessage(`Stop closes the SQL session of ${displayName(cfg.name)}: the server may still finish, and commit, a running statement. Choose Query cancellation in Edit Connection.`);
+      }
       await limitUpdate;
       if (doc.isClosed) return;
       const sets: Live[] = [];
@@ -1465,7 +1496,11 @@ export function activate(ctx: vscode.ExtensionContext) {
         // A schema probe would fix a repeatable-read snapshot before the confirmation, which shows the transaction instead.
         const probe = !postgresAffinityRequired(profile) && (cfg.engine !== 'postgres' || await readTransactionStatus(job, cfg, driver) !== 'active' ||
           await withRunningDriver(job, cfg, driver, () => currentCatalogSnapshot(driver)));
-        if (!tablePreview && probe && original.sessionSchema !== await effectiveSchema(job, cfg, driver)) {
+        // Only a rerun that will be confirmed may read the MySQL database on the SQL session; its confirmation says so.
+        // shortcut: when that read finds another schema, the refusal below discloses nothing; pass the expected schema
+        // into approveStatement if users need to know their diagnostics were replaced in that case.
+        const confirmed = profile.production ? requiresProductionConfirmation(original.sql, cfg.engine) : !readsOnly(original.sql, cfg.engine);
+        if (!tablePreview && probe && original.sessionSchema !== await effectiveSchema(job, cfg, driver, undefined, confirmed)) {
           throw new GridReviewError('The query session changed schemas. Run the query from its editor to choose the target again.');
         }
         await limitUpdate;

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { limitMySqlPackets } from './mysql-packet-limit.ts';
+import { limitMySqlPackets, wireLimitedResults } from './mysql-packet-limit.ts';
 
 const limit = 16 * 1024 * 1024;
 
@@ -17,6 +17,8 @@ function guarded(compress = false) {
     config: { compress },
     packetParser: { execute: (chunk: Buffer) => { fed.push(chunk); }, hasPendingData: () => fed.length > 0 },
     stream: { destroyed: false, error: undefined as Error | undefined, destroy(e: Error) { this.destroyed = true; this.error = e; } },
+    _command: null as object | null,
+    handlePacket() {},
   };
   const responseLimit = limitMySqlPackets(conn);
   const feed = (...chunks: Buffer[]) => chunks.forEach(c => conn.packetParser.execute(c));
@@ -50,10 +52,12 @@ test('mysql2 starts a queued command before receiving its first packet', () => {
 test('normal traffic passes through unchanged, including several packets per chunk and split headers', () => {
   const { conn, fed, feed } = guarded();
   const stream = Buffer.concat([packet(5, 1), packet(0, 2), packet(300, 3), packet(0xffffff - 1, 4)]);
-  const chunks = [stream.subarray(0, 2), stream.subarray(2, 11), stream.subarray(11, 12), stream.subarray(12)];
-  feed(...chunks);
+  feed(stream.subarray(0, 2));
+  assert.deepEqual(fed, [], 'a split header is held back');
+  assert.equal(conn.packetParser.hasPendingData(), true);
+  feed(stream.subarray(2, 11), stream.subarray(11, 12), stream.subarray(12));
   assert.equal(conn.stream.destroyed, false);
-  assert.deepEqual(fed, chunks);
+  assert.deepEqual(Buffer.concat(fed), stream);
   assert.equal(conn.packetParser.hasPendingData(), true);
 });
 
@@ -98,7 +102,49 @@ test('a header split across chunks is still checked', () => {
     assert.equal(conn.stream.destroyed, false);
     feed(continuation.subarray(split));
     assert.equal(conn.stream.destroyed, true);
-    assert.equal(Buffer.concat(fed).length, 4 + 0xffffff + split);
+    assert.equal(Buffer.concat(fed).length, 4 + 0xffffff);
+  }
+});
+
+function inState(command: object, paused = false) {
+  const guard = guarded();
+  return { ...guard, conn: Object.assign(guard.conn, { _command: command, _paused: paused, sequenceId: 2 }) };
+}
+
+test('a row that needs a continuation packet is skipped unread, keeping later packets and sequence ids in step', () => {
+  const command = { next: { name: 'row' }, _resultIndex: 0 };
+  const { conn, fed, feed } = inState(command);
+  const before = packet(3, 1);
+  const after = Buffer.concat([packet(7, 5), packet(5, 6)]); // A later row, then EOF.
+  const stream = Buffer.concat([before, packet(0xffffff, 2), packet(0xffffff, 3), packet(2, 4), after]);
+  const second = before.length + 4 + 0xffffff, third = second + 4 + 0xffffff, later = third + 6;
+  // Split inside every header, including the skipped ones.
+  const cuts = [0, before.length + 2, second + 1, third + 3, later + 2, stream.length];
+  feed(...cuts.slice(1).map((end, i) => stream.subarray(cuts[i], end)));
+  assert.equal(conn.stream.destroyed, false);
+  assert.deepEqual(Buffer.concat(fed), Buffer.concat([before, after]));
+  assert.equal(conn.sequenceId, 5, 'mysql2 expects the next row to carry sequence id 5');
+  assert.ok(wireLimitedResults.has(command));
+
+  // A payload of exactly 0xFFFFFF also needs a continuation, so the largest row kept is 16 MiB - 2 bytes.
+  const exact = inState({ next: { name: 'row' }, _resultIndex: 0 });
+  exact.feed(packet(0xffffff, 2), packet(0, 3), packet(0xfffffe, 4));
+  assert.deepEqual(exact.fed.map(chunk => chunk.length), [4 + 0xfffffe]);
+  assert.equal(exact.conn.sequenceId, 4);
+});
+
+test('only a row is skipped, and only a row in the first result set truncates the result', () => {
+  const later = { next: { name: 'row' }, _resultIndex: 1 };
+  const call = inState(later);
+  call.feed(packet(0xffffff, 2), packet(2, 3));
+  assert.equal(call.conn.stream.destroyed, false);
+  assert.equal(wireLimitedResults.has(later), false);
+  // Field definitions, a paused connection (its state lags) and no command at all still close the session.
+  for (const [command, paused] of [[{ next: { name: 'readField' } }, false], [{ next: { name: 'row' } }, true], [{}, false]] as const) {
+    const { conn, fed, feed } = inState(command, paused);
+    feed(packet(0xffffff, 2), packet(2, 3));
+    assert.match(conn.stream.error!.message, wireLimit);
+    assert.equal(Buffer.concat(fed).length, 4 + 0xffffff);
   }
 });
 
@@ -112,6 +158,13 @@ test('a logical packet of exactly 16 MiB is allowed and the count resets for the
 
 test('compressed connections are refused', () => {
   assert.throws(() => guarded(true), /Compressed MySQL connections are not supported/);
+});
+
+test('a connection without the patched mysql2 members is refused instead of running unlimited', () => {
+  const stream = { destroyed: false, destroy() {} };
+  assert.throws(() => limitMySqlPackets({ config: {}, packetParser: { execute() {} }, stream, _command: null }), /packet internals changed/);
+  assert.throws(() => limitMySqlPackets({ config: {}, packetParser: { execute() {} }, stream, handlePacket() {} }), /packet internals changed/);
+  assert.throws(() => limitMySqlPackets({ config: {}, stream, _command: null, handlePacket() {} }), /packet internals changed/);
 });
 
 test('aggregate bootstrap limit stops excess packets before the driver receives them', () => {

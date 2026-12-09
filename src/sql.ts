@@ -810,6 +810,33 @@ export function mayImplicitlyCommit(sql: string, dialect: Dialect): boolean {
     first === 'shutdown' && dialect === 'mariadb';
 }
 
+/** Why a statement can change every row or remove an object, or undefined. SQL the lexer cannot fully check is flagged on any such word. */
+export function highRiskReason(sql: string, dialect: Dialect): string | undefined {
+  const { tokens, uncertain, executable } = lexSql(sql, dialect);
+  if (uncertain || executable || hasMultipleStatements(tokens)) {
+    return /\b(?:update|delete|truncate|drop)\b/i.test(sql) ? 'This SQL could not be fully checked and may run UPDATE, DELETE, TRUNCATE or DROP.' : undefined;
+  }
+  const word = (t: SqlToken | undefined) => t?.kind === 'word' ? t.lower : '';
+  if (word(tokens[0]) === 'truncate') return 'TRUNCATE deletes every row.';
+  // A MySQL or MariaDB temporary object belongs to this session alone.
+  if (word(tokens[0]) === 'drop' && word(tokens[1]) !== 'temporary') return 'DROP permanently removes database objects and any data in them.';
+  // shortcut: UPDATE and DELETE count only at the start of the statement or a parenthesized query, or after EXPLAIN ANALYZE;
+  // SQL run by CALL, DO, EXECUTE, functions or triggers is not inspected. Upgrade to a parser if those need this guard.
+  for (let i = 0; i < tokens.length; i++) {
+    const verb = word(tokens[i]), prev = tokens[i - 1];
+    if (verb !== 'update' && verb !== 'delete') continue;
+    if (prev && !isSymbol(prev, '(') && !isSymbol(prev, ')') && !['analyze', 'analyse', 'verbose'].includes(word(prev))) continue;
+    // Only a WHERE at the statement's own depth limits its rows; one in a subquery does not.
+    let depth = 0, where = false;
+    for (let j = i + 1; j < tokens.length && depth >= 0 && !where; j++) {
+      if (isSymbol(tokens[j], '(')) depth++;
+      else if (isSymbol(tokens[j], ')')) depth--;
+      else where = !depth && word(tokens[j]) === 'where';
+    }
+    if (!where) return `This ${verb.toUpperCase()} has no WHERE clause and can ${verb === 'update' ? 'change' : 'delete'} every row.`;
+  }
+}
+
 /** Finish a PostgreSQL transaction without leaving a new or prepared transaction behind. */
 export function endsPostgresTransaction(sql: string, rollbackOnly = false): boolean {
   const { tokens, executable, uncertain } = lexSql(sql, 'postgres');

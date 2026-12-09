@@ -215,7 +215,9 @@ test('MySQL keeps normal acknowledgement status and retires unexpected result se
     core = Object.assign(new EventEmitter(), {
       config: { charsetNumber: 45 },
       stream: { destroyed: false, destroy() { this.destroyed = true; } },
-      packetParser: {},
+      packetParser: { execute() {} },
+      _command: null,
+      handlePacket() {},
       unprepare() {},
       bound: [],
       execute({ sql, values }) {

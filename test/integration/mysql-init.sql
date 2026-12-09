@@ -11,6 +11,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON shop.* TO 'fixture_writer'@'%';
 GRANT SELECT ON shop.* TO 'fixture_readonly'@'%';
 GRANT SELECT (PROCESSLIST_ID, ATTR_NAME, ATTR_VALUE) ON performance_schema.session_account_connect_attrs TO 'fixture_readonly'@'%';
 GRANT SELECT (THREAD_ID, PROCESSLIST_ID) ON performance_schema.threads TO 'fixture_readonly'@'%';
--- MySQL 8 provides per-thread system variables. The MariaDB fixture does not expose this table.
-/*!80000 GRANT SELECT (THREAD_ID, VARIABLE_NAME, VARIABLE_VALUE) ON performance_schema.variables_by_thread TO 'fixture_readonly'@'%' */;
+-- MySQL 5.7.6 and later provide per-thread system variables. The MariaDB fixture does not expose this table.
+/*!50706 GRANT SELECT (THREAD_ID, VARIABLE_NAME, VARIABLE_VALUE) ON performance_schema.variables_by_thread TO 'fixture_readonly'@'%' */;
 FLUSH PRIVILEGES;

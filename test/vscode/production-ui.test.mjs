@@ -198,6 +198,7 @@ async function runUiRegression() {
     assert.equal(savedRun.session, firstRun.session, 'saving a generated query replaced its open database session');
     const renamed = await renameOpenQuery(cdp, workspace, prod, savedRun, quotedTable);
     await checkPartialWrite(cdp, db, workspace, prod, switchSchema, observed);
+    await checkDevelopmentDrop(cdp, staging, workspace, stage, observed);
     await switchActive(cdp, stage.name);
     await cdp.close();
     cdp = undefined;
@@ -409,6 +410,25 @@ async function checkPartialWrite(cdp, db, workspace, profile, fixtureSchema, obs
   await cdp.waitForNoDialog();
   await cdp.waitForMainEval(`![...document.querySelectorAll('[aria-label^="Stop Query"]')].some(x => x.offsetParent)`);
   assert.deepEqual(await readEffects(), expected, 'cancelling review must leave the attempt count unchanged');
+}
+
+async function checkDevelopmentDrop(cdp, staging, workspace, profile, observed) {
+  const table = `ui_drop_${process.pid}_${Math.floor(Math.random() * 0x1000000).toString(16)}`;
+  await staging.query(`CREATE TABLE ${qualified(profile.database, table)} (id INT)`);
+  const sql = `DROP TABLE ${quoteIdent(table)}`;
+  const name = 'staging-drop.sql';
+  await writeFile(join(workspace, name), sql + ';\n');
+  await openExplorerFile(cdp, name);
+  await switchActive(cdp, profile.name);
+  await runVisibleSelection(cdp);
+  const approval = await waitForDialog(cdp, sql);
+  record(observed, 'development-drop', approval);
+  for (const text of ['Run this statement?', `Connection · ${profile.name} · ${profile.host}:${profile.port}`,
+    `Database ${profile.database}`, 'DROP permanently removes']) assert.ok(approval.text.includes(text), `development DROP confirmation omitted ${text}`);
+  assert.equal(await tableExistsIn(staging, table, profile.database), true, 'the DROP ran before confirmation');
+  await clickDialogButton(cdp, 'Run');
+  await cdp.waitForNoDialog();
+  await waitForDb(async () => !await tableExistsIn(staging, table, profile.database));
 }
 
 function connectionDetails(name, port, production) {

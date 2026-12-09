@@ -10,7 +10,7 @@ const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { credentialTarget } = require('../src/operation-target.ts');
+const { credentialTarget, hasMySqlCancellationChoice, mysqlCloseOnStopChoice } = require('../src/operation-target.ts');
 const { trustStorage } = require('./trusted-storage.cjs');
 
 const opens = [];
@@ -72,6 +72,7 @@ const driversFixture = `data:text/javascript,${encodeURIComponent(`
     return d;
   };
   export const queryCommand = (d, sql, params) => d.query(sql, params);
+  export const capMySqlLockWait = async (d, seconds) => { d.lockWaitCap = seconds; };
   export const schemas = async d => state.schemas ? state.schemas(d) : [];
   export const tables = async () => [];
   export const columns = async () => [];
@@ -186,8 +187,27 @@ test('new connections default to Production and preselect TLS for TCP endpoints'
     const { cfg } = await promptConnection();
     assert.equal(cfg.production, true, host);
     assert.equal(cfg.ssl, ssl, host);
-    assert.equal(cfg.mysqlCancellationRoute, undefined);
+    // The wizard asked what Stop does; accepting its first answer records that choice, never the KILL route.
+    assert.equal(cfg.mysqlCancellationRoute, mysqlCloseOnStopChoice(cfg));
   }
+});
+
+test('Retry asks what Stop does for a MySQL profile with no recorded choice, and the saved choice follows its endpoint', async () => {
+  const { Connections, reviseConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const legacy = config({ id: 'mysql-stop-choice', engine: 'mysql', port: 3306 });
+  const draft = { cfg: { ...legacy } };
+  state.picks = ['Retry Connection'];
+  assert.equal(await reviseConnection(draft, legacy), false, 'escaping the Stop question must not retry');
+  state.picks = ['Retry Connection', 'Close this session only'];
+  assert.equal(await reviseConnection(draft, legacy), true);
+  assert.equal(hasMySqlCancellationChoice(draft.cfg), true);
+  const conns = new Connections(context(legacy));
+  try {
+    await conns.save(draft.cfg, undefined, legacy, 'secret');
+    assert.equal(conns.list()[0].mysqlCancellationRoute, mysqlCloseOnStopChoice(draft.cfg));
+    assert.equal(hasMySqlCancellationChoice({ ...conns.list()[0], port: 3307 }), false);
+  } finally { await conns.dispose(); }
 });
 
 test('local TLS connections can bind a forwarded certificate hostname', async () => {
@@ -216,12 +236,12 @@ test('MySQL cancellation approval applies to the chosen endpoint and is cleared 
     const approved = conns.list()[0];
     assert.equal(hasMySqlCancellationRoute(approved), true);
     const edit = { cfg: { ...approved } };
-    state.picks = ['Default schema', 'Retry Connection', 'No'];
+    state.picks = ['Default schema', 'Retry Connection', 'Close this session only', 'No'];
     state.inputs = ['another_database'];
     assert.equal(await reviseConnection(edit, approved), true);
     assert.equal(hasMySqlCancellationRoute(edit.cfg), false);
     await conns.save(edit.cfg, undefined, approved, 'secret');
-    assert.equal(conns.list()[0].mysqlCancellationRoute, undefined);
+    assert.equal(conns.list()[0].mysqlCancellationRoute, mysqlCloseOnStopChoice(edit.cfg));
   } finally { await conns.dispose(); }
 });
 
@@ -275,7 +295,7 @@ test('Edit Details clears Production consent for engine and SSL changes before R
   const state = globalThis.__dbClientConnectionsTest;
   for (const [id, picks, expected] of [
     ['retry-engine-target', ['Database engine', 'PostgreSQL', 'Retry Connection', 'accept default'], { engine: 'postgres', ssl: true }],
-    ['retry-ssl-target', ['Use SSL', 'Yes', 'Retry Connection', 'accept default'], { engine: 'mysql', ssl: true }],
+    ['retry-ssl-target', ['Use SSL', 'Yes', 'Retry Connection', 'accept default', 'accept default'], { engine: 'mysql', ssl: true }],
   ]) {
     const cfg = config({ id, engine: 'mysql', production: false, ssl: id === 'retry-engine-target' });
     const draft = { cfg: { ...cfg }, password: 'old-password' };
@@ -1662,5 +1682,29 @@ test('schema column type descriptions display formatting characters visibly', as
     const row = navigator.row({ kind: 'column', cfg, column });
     assert.equal(row.description, 'domain\\u{202e}\\$(warning)\\u{a} PK');
   } finally { await conns.dispose(); }
+});
+
+test('only SQL sessions cap their metadata-lock wait, and an invalid setting keeps the default', async () => {
+  const { Connections, lockWaitSeconds } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const cfg = config({ id: 'lock-wait-cap', engine: 'mysql', port: 3306 });
+  const conns = new Connections(context(cfg));
+  try {
+    state.settings = { 'dbClient.lockWaitTimeout': 7 };
+    const shared = await conns.driver(cfg);
+    const tab = await conns.queryDriver({ cfg, schema: 'shop', document: { isClosed: false } });
+    const metadata = await conns.metadata(cfg);
+    const fresh = await conns.fresh(cfg);
+    assert.deepEqual([shared.lockWaitCap, tab.lockWaitCap, metadata.lockWaitCap, fresh.lockWaitCap], [7, 7, undefined, undefined]);
+    for (const value of [-1, 1.5, '30', undefined]) {
+      state.settings = { 'dbClient.lockWaitTimeout': value };
+      assert.equal(lockWaitSeconds(), 10, String(value));
+    }
+    state.settings = { 'dbClient.lockWaitTimeout': 0 };
+    assert.equal(lockWaitSeconds(), 0);
+  } finally {
+    state.settings = undefined;
+    await conns.dispose();
+  }
 });
 
