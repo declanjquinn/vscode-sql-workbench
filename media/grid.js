@@ -260,8 +260,6 @@ function render() {
   if (!s) {
     resultActions.replaceChildren();
     resultCount.textContent = '';
-    resultActions.replaceChildren();
-    resultCount.textContent = '';
     const textContent = sets ? 'No records returned.' : '';
     app.replaceChildren(el('p', { className: 'empty', textContent }));
     return;
@@ -419,7 +417,9 @@ function renderOutput(entries, append, oldest) {
   outputScroll.scrollTop = outputScroll.scrollHeight;
 }
 
-window.addEventListener('message', ({ data: m }) => {
+window.addEventListener('message', ({ data: m, origin }) => {
+  // VS Code relays host messages from the webview shell frame, which shares this frame's origin; other frames do not.
+  if (origin !== window.origin) return;
   // Commit an open cell edit to the result it belongs to before any result is replaced and re-rendered.
   if ((m.type === 'set' || m.type === 'sets' || m.type === 'freeze') && document.activeElement?.isContentEditable) document.activeElement.blur();
   if (m.type === 'target') {
@@ -440,7 +440,19 @@ window.addEventListener('message', ({ data: m }) => {
     renderOutput(m.entries, m.append, m.oldest);
     return;
   }
-  if (m.type === 'sets') { sets = m.sets; pend = sets.map(fresh); sorts = []; cur = 0; sel = null; }
+  if (m.type === 'retain') {
+    const keep = new Set(m.ids);
+    if (!sets?.some(s => !keep.has(s.id))) return;
+    if (document.activeElement?.isContentEditable) document.activeElement.blur();
+    const active = sets[cur];
+    const indexes = sets.flatMap((s, i) => keep.has(s.id) ? [i] : []);
+    sets = indexes.map(i => sets[i]);
+    pend = indexes.map(i => pend[i]);
+    sorts = indexes.map(i => sorts[i]);
+    cur = sets.indexOf(active);
+    if (cur < 0) { cur = 0; sel = null; editingDirty = false; }
+  }
+  else if (m.type === 'sets') { sets = m.sets; pend = sets.map(fresh); sorts = []; cur = 0; sel = null; }
   else if (m.type === 'set') {
     const column = sorts[m.index]?.column;
     if (column !== undefined && sets[m.index].fields[column] !== m.set.fields[column]) sorts[m.index] = undefined;

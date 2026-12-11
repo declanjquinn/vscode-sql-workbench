@@ -6,9 +6,10 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { open, schemas, tables, columns, columnNames, tableNames, primaryKey, editTarget, applyEdits, binaryColumns, CommitOutcomeUnknownError,
-  UserTransactionRolledBackError, PostgresEncodingError, acknowledgeRollback, transactionRollbackNotice, recordStatementRollback, readMySqlTimestampOffset } from './drivers.ts';
+  UserTransactionRolledBackError, PostgresEncodingError, acknowledgeRollback, transactionRollbackNotice, recordStatementRollback, readMySqlTimestampOffset,
+  serverError } from './drivers.ts';
 import { cancelPostgres, postgresOptions } from './postgres-connection.ts';
-import { mysqlCancellationApproval } from './operation-target.ts';
+import { mysqlCancellationApproval, mysqlWriteApproval } from './operation-target.ts';
 import { readCa } from './private-ca.ts';
 import { capMySqlLockWait, prepareMySqlGridWait } from './drivers.ts';
 import type { ConnConfig, Driver } from './drivers.ts';
@@ -26,6 +27,7 @@ const requiredPort = (name: string) => {
 };
 const rootPassword = env('DBCLIENT_TEST_ROOT_PASSWORD', '');
 const mysqlCa = env('DBCLIENT_TEST_MYSQL_CA');
+const mariaCa = env('DBCLIENT_TEST_MARIADB_CA');
 const pgCa = env('DBCLIENT_TEST_POSTGRES_CA');
 const wrongPgCa = env('DBCLIENT_TEST_WRONG_POSTGRES_CA');
 const writerPassword = env('DBCLIENT_TEST_WRITER_PASSWORD');
@@ -36,7 +38,9 @@ const configs: TestConfig[] = ([
   { id: 'm', name: 'mysql', engine: 'mysql', production: false, host: mysqlCa ? 'localhost' : '127.0.0.1', port: requiredPort('DBCLIENT_TEST_MYSQL_PORT')!,
     user: 'root', schema: 'shop', sleep: 'SELECT SLEEP(20)', password: rootPassword,
     ssl: Boolean(mysqlCa), ca: mysqlCa || undefined, caFingerprint: mysqlCa ? (await readCa(mysqlCa)).fingerprint : undefined },
-  { id: 'ma', name: 'mariadb', engine: 'mariadb', production: false, host: '127.0.0.1', port: requiredPort('DBCLIENT_TEST_MARIADB_PORT')!, user: 'root', schema: 'shop', sleep: 'SELECT SLEEP(20)', password: rootPassword },
+  { id: 'ma', name: 'mariadb', engine: 'mariadb', production: false, host: mariaCa ? 'localhost' : '127.0.0.1', port: requiredPort('DBCLIENT_TEST_MARIADB_PORT')!,
+    user: 'root', schema: 'shop', sleep: 'SELECT SLEEP(20)', password: rootPassword,
+    ssl: Boolean(mariaCa), ca: mariaCa || undefined, caFingerprint: mariaCa ? (await readCa(mariaCa)).fingerprint : undefined },
   { id: 'p', name: 'postgres', engine: 'postgres', production: false, host: '127.0.0.1', port: requiredPort('DBCLIENT_TEST_POSTGRES_PORT')!,
     user: 'postgres', database: 'shop', schema: 'public', sleep: 'SELECT pg_sleep(20)', password: rootPassword,
     ssl: Boolean(pgCa), ca: pgCa || undefined, caFingerprint: pgCa ? (await readCa(pgCa)).fingerprint : undefined },
@@ -87,6 +91,14 @@ test('a full InnoDB lock table or a MariaDB snapshot conflict, like a deadlock, 
   }
 });
 
+test('a client-library or killed-connection error that a proxy relays as an ERR packet leaves the outcome unknown', () => {
+  for (const [errno, state] of [[2013, 'HY000'], [2006, 'HY000'], [1927, '70100']] as const) {
+    assert.equal(serverError(Object.assign(new Error('lost'), { errno, sqlState: state })), false, String(errno));
+  }
+  assert.equal(serverError(Object.assign(new Error('duplicate'), { errno: 1062, sqlState: '23000' })), true);
+  assert.equal(serverError(Object.assign(new Error('interrupted'), { errno: 1317, sqlState: '70100' })), true);
+});
+
 for (const cfg of configs) {
   const e = cfg.engine;
   let d: Driver;
@@ -105,6 +117,60 @@ for (const cfg of configs) {
   const target = async (sql: string) => editTarget(d, (await d.query(sql)).raw);
   const names = async () => (await d.query('SELECT name FROM customer ORDER BY id')).rows.map(r => r[0]);
   after(() => d?.close());
+
+  if (e === 'mysql' && cfg.ssl) {
+    test('mysql: reporting sessions verify account, roles, helper, read-only mode and time budget', async () => {
+      const reader = { ...cfg, database: cfg.schema, production: true, user: 'fixture_readonly' };
+      const session = await open({ ...reader, mysqlCancellationRoute: mysqlCancellationApproval(reader) }, readonlyPassword, undefined, undefined, 2);
+      try {
+        const helper = await open(reader, readonlyPassword);
+        try {
+          assert.match(session.mysqlAccount!.role, /^fixture_readonly@/);
+          assert.equal(session.mysqlQueryTimeoutMs, 2000);
+          assert.equal(await session.schemaForConfirmation!(helper), cfg.schema);
+          const [row] = (await session.query('SELECT @@SESSION.max_execution_time, VERSION(), CURRENT_USER()')).rows;
+          assert.ok(Number(row[0]) > 0 && Number(row[0]) <= 2000);
+          assert.equal(session.mysqlAccount!.role, row[2]);
+          if (parseInt(String(row[1]), 10) >= 8) {
+            assert.equal(session.mysqlAccount!.loginRoles, (await session.query('SELECT CURRENT_ROLE()')).rows[0][0]);
+          }
+          assert.ok((await session.query('SELECT COUNT(*) FROM customer')).rows.length);
+          let attempts = 0;
+          const result = await session.query('SELECT id FROM customer', undefined, undefined, 1, true, Infinity, undefined,
+            async () => { attempts++; throw new Error('helper unavailable'); });
+          assert.deepEqual([attempts, result.truncated, result.drained], [1, true, true]);
+        } finally { await helper.close(); }
+      } finally { await session.close(); }
+    });
+
+    test('mysql: reporting mode protects even a writable login and keeps a distinct confirmed-write session', async () => {
+      const profile = { ...cfg, database: cfg.schema, production: true, user: 'fixture_writer' };
+      const reader = await open(profile, writerPassword);
+      const noop = 'UPDATE customer SET name = name WHERE 1 = 0';
+      try {
+        await assert.rejects(reader.query(noop), { errno: 1792 });
+        const writer = await open({ ...profile, mysqlWriteApproval: mysqlWriteApproval(profile) }, writerPassword);
+        try {
+          assert.equal((await writer.query(noop)).affected, 0);
+          assert.equal(writer.mysqlQueryTimeoutMs, 30000);
+        } finally { await writer.close(); }
+      } finally { await reader.close(); }
+    });
+  }
+
+  if (e !== 'postgres' && cfg.ssl) test(`${e}: production TLS verifies the approved hostname and issuer through a forwarded address`, async () => {
+    const forwarded = { ...cfg, user: markerUser, production: true, host: '127.0.0.1', tlsServerName: 'localhost' };
+    const c = await open(forwarded, markerPassword);
+    try {
+      assert.ok((await c.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).rows[0][1]);
+    } finally { await c.close(); }
+    const tryConnection = async (profile: ConnConfig) => (await open(profile, markerPassword)).close();
+    await assert.rejects(tryConnection({ ...forwarded, tlsServerName: 'mismatch.invalid' }), /does not match|altnames/i);
+    if (wrongPgCa) {
+      const caFingerprint = (await readCa(wrongPgCa)).fingerprint;
+      await assert.rejects(tryConnection({ ...forwarded, ca: wrongPgCa, caFingerprint }), /certificate|issuer/i);
+    }
+  });
 
   if (e === 'mariadb') test('mariadb: the explicit selection reaches MSSQL mode as one bracket-quoted identifier', async () => {
     const session = await connect();
@@ -717,46 +783,79 @@ END`);
     assert.deepEqual([all.rows.length, all.truncated], [3, false]);
   });
 
-  test(`${e}: a simple read stops on the server past the row limit and keeps the transaction`, async () => {
+  test(`${e}: row limits keep the open transaction and only stop eligible reads`, async () => {
     const victim = await connect();
     try {
       await victim.setSchema(cfg.schema);
-      // DDL commits on MySQL, so the fixture comes first. Each 20 KB row is flushed at once and sleeps 0.1s,
-      // so reading all 200 rows takes 20 seconds.
-      if (e !== 'postgres') for (const sql of ['DROP VIEW IF EXISTS limit_probe', 'DROP TABLE IF EXISTS limit_probe_rows',
-        'CREATE TABLE limit_probe_rows (n INT PRIMARY KEY)',
-        // MySQL 5.7 has no window functions.
-        'INSERT INTO limit_probe_rows SELECT @limit_n := @limit_n + 1 FROM information_schema.columns, (SELECT @limit_n := 0) seed LIMIT 200',
-        "CREATE VIEW limit_probe AS SELECT n, REPEAT('x', 20000) AS pad FROM limit_probe_rows WHERE SLEEP(0.1) = 0"]) await victim.query(sql);
       await victim.query(e === 'postgres' ? 'BEGIN' : 'START TRANSACTION');
       await victim.query("UPDATE customer SET note = 'in flight' WHERE id = 1");
-      // Every row past the 50th divides by zero, so this read succeeds only if the server stops first.
-      if (e === 'postgres') await victim.query('CREATE TEMP VIEW limit_probe AS SELECT 1 / (n - 50) AS n FROM generate_series(1, 100) n');
-      const started = Date.now();
-      const r = await victim.query('SELECT * FROM limit_probe', undefined, undefined, 10, true, Infinity, undefined, connect);
-      assert.deepEqual([r.rows.length, r.truncated, r.drained], [10, true, undefined]);
-      assert.ok(Date.now() - started < 10_000, 'the server should stop long before the read ends');
-      if (e !== 'postgres') {
-        // Without a verified helper the read runs to the end: the limit never closes the session.
-        const unverified = await victim.query('SELECT * FROM limit_probe_rows', undefined, undefined, 10, true, Infinity, undefined,
-          () => Promise.reject(new Error('no helper')));
-        assert.deepEqual([unverified.rows.length, unverified.truncated, unverified.drained], [10, true, true]);
-        // A profile without the verified route never asks for a helper, and the result says the server sent every row.
+      if (e === 'postgres') {
+        // This read succeeds only if the server stops before the 50th row.
+        await victim.query('CREATE TEMP VIEW limit_probe AS SELECT 1 / (n - 50) AS n FROM generate_series(1, 100) n');
+        const r = await victim.query('SELECT * FROM limit_probe', undefined, undefined, 10, true, Infinity, undefined, connect);
+        assert.deepEqual([r.rows.length, r.truncated, r.drained], [10, true, undefined]);
+      } else {
+        // Safe diagnostics can still request automatic cancellation. A failed helper must leave the session intact.
+        let helpers = 0;
+        const unavailable = async () => { helpers++; throw new Error('no helper'); };
+        const unverified = await victim.query('SHOW STATUS', undefined, undefined, 10, true, Infinity, undefined, unavailable);
+        assert.deepEqual([unverified.rows.length, unverified.truncated, unverified.drained, helpers], [10, true, true, 1]);
         const unrouted = await open(cfg, cfg.password);
         try {
-          await unrouted.setSchema(cfg.schema);
-          let helpers = 0;
-          const drained = await unrouted.query('SELECT * FROM limit_probe_rows', undefined, undefined, 10, true, Infinity, undefined,
-            () => { helpers++; return connect(); });
-          assert.deepEqual([drained.rows.length, drained.truncated, drained.drained, helpers], [10, true, true, 0]);
+          const drained = await unrouted.query('SHOW STATUS', undefined, undefined, 10, true, Infinity, undefined, unavailable);
+          assert.deepEqual([drained.rows.length, drained.truncated, drained.drained, helpers], [10, true, true, 1]);
         } finally { await unrouted.close(); }
       }
       assert.equal(await status(victim), 'active');
       assert.deepEqual((await victim.query('SELECT note FROM customer WHERE id = 1')).rows, [['in flight']]);
       await victim.query('ROLLBACK');
+    } finally { await victim.close(); }
+  });
+
+  if (e !== 'postgres') test(`${e}: a definer view can write even on failure and must drain past the display limit`, async () => {
+    const reader = { ...cfg, user: 'fixture_readonly', production: !!cfg.ssl };
+    const connectReader = () => open({ ...reader, mysqlWriteApproval: mysqlWriteApproval(reader),
+      mysqlCancellationRoute: mysqlCancellationApproval(reader) }, readonlyPassword);
+    const session = await connectReader();
+    const cleanup = async () => {
+      await d.query('DROP VIEW IF EXISTS limit_probe');
+      await d.query('DROP FUNCTION IF EXISTS limit_visit');
+      await d.query('DROP TABLE IF EXISTS limit_probe_rows, limit_probe_hits');
+    };
+    try {
+      await cleanup();
+      await d.query('CREATE TABLE limit_probe_rows (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await d.query('CREATE TABLE limit_probe_hits (hits INT) ENGINE=MyISAM');
+      await d.query('INSERT INTO limit_probe_hits VALUES (0)');
+      await d.query(`CREATE FUNCTION limit_visit(n INT) RETURNS INT DETERMINISTIC MODIFIES SQL DATA
+        BEGIN
+          UPDATE limit_probe_hits SET hits = hits + 1;
+          IF n = 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture read failed'; END IF;
+          RETURN n;
+        END`);
+      await d.query('CREATE SQL SECURITY DEFINER VIEW limit_probe AS SELECT limit_visit(id) AS visited FROM limit_probe_rows');
+      const sql = 'SELECT * FROM shop.limit_probe';
+      const hits = async () => Number((await d.query('SELECT hits FROM limit_probe_hits')).rows[0][0]);
+      await d.query('INSERT INTO limit_probe_rows VALUES (0)');
+      if (e === 'mysql' && reader.production) {
+        const reporting = await open(reader, readonlyPassword);
+        try {
+          await assert.rejects(reporting.query(sql), { errno: 1792 });
+          assert.equal(await hits(), 0);
+        } finally { await reporting.close(); }
+      }
+      await assert.rejects(session.query(sql), /fixture read failed/);
+      assert.equal(await hits(), 1);
+
+      await d.query('DELETE FROM limit_probe_rows');
+      await d.query('INSERT INTO limit_probe_rows VALUES (1), (2), (3), (4)');
+      let helpers = 0;
+      const result = await session.query(sql, undefined, undefined, 1, true, Infinity, undefined, () => { helpers++; return connectReader(); });
+      assert.deepEqual([result.rows.length, result.truncated, result.drained, helpers], [1, true, true, 0]);
+      assert.equal(await hits(), 5);
     } finally {
-      await victim.close();
-      if (e !== 'postgres') for (const sql of ['DROP VIEW IF EXISTS limit_probe', 'DROP TABLE IF EXISTS limit_probe_rows']) await d.query(sql);
+      await session.close();
+      await cleanup();
     }
   });
 
@@ -968,6 +1067,46 @@ END`);
       await writerGuard.close();
       await writer.close();
       await d.query(`DROP TABLE IF EXISTS ${name}`);
+    }
+  });
+
+  if (e !== 'postgres') test(`${e}: production grid refuses disabled integrity checks on the writing session`, async () => {
+    const suffix = randomUUID().replaceAll('-', '');
+    const table = 'grid_child_' + suffix;
+    const parent = d.quoteId('grid_parent_' + suffix), child = d.quoteId(table);
+    const writer = await connect(), guard = await connect();
+    try {
+      await writer.setSchema(cfg.schema);
+      await d.query(`CREATE TABLE ${parent} (id INT PRIMARY KEY) ENGINE=InnoDB`);
+      await d.query(`CREATE TABLE ${child} (id INT PRIMARY KEY, ref_id INT, FOREIGN KEY (ref_id) REFERENCES ${parent}(id)) ENGINE=InnoDB`);
+      await d.query(`INSERT INTO ${parent} VALUES (1)`);
+      await d.query(`INSERT INTO ${child} VALUES (1, 1)`);
+      const relation = { schema: cfg.schema, table };
+      const snapshot = await writer.pinResultTable!(guard, relation);
+      assert.ok(snapshot);
+      const result = await writer.query(`SELECT * FROM ${child}`);
+      await guard.close();
+      const t = await editTarget(d, result.raw, true, { ...relation, ...snapshot });
+      if (typeof t === 'string') throw new Error(t);
+      const edits = buildEdits(t, result.rows, { ...none, updates: { 0: { 1: '2' } } }, writer.quoteId.bind(writer), writer.ph.bind(writer));
+      const checks = ['foreign_key_checks', 'unique_checks'];
+      if (e === 'mariadb') checks.push('check_constraint_checks');
+      for (const name of checks) {
+        await writer.query(`SET SESSION ${name} = 0`);
+        await assert.rejects(applyEdits(writer, edits, undefined, t, true), new RegExp(name));
+        assert.equal(await status(writer), 'idle');
+        assert.equal(Number((await writer.query(`SELECT @@session.${name}`)).rows[0][0]), 0);
+        assert.deepEqual((await d.query(`SELECT * FROM ${child}`)).rows, [[1, 1]]);
+        await writer.query(`SET SESSION ${name} = 1`);
+      }
+      await d.query(`INSERT INTO ${parent} VALUES (2)`);
+      assert.equal(await applyEdits(writer, edits, undefined, t, true), 'committed');
+      assert.deepEqual((await d.query(`SELECT * FROM ${child}`)).rows, [[1, 2]]);
+    } finally {
+      await guard.close();
+      await writer.close();
+      await d.query(`DROP TABLE IF EXISTS ${child}`);
+      await d.query(`DROP TABLE IF EXISTS ${parent}`);
     }
   });
 
@@ -1396,6 +1535,24 @@ END`);
     }
   });
 
+  if (e !== 'postgres') test(`${e}: the catalog session keeps no table lock when sessions start with autocommit off`, async () => {
+    const c = await connect();
+    const metadata = await connect();
+    const table = c.quoteId(cfg.schema) + '.' + c.quoteId('catalog_autocommit_' + randomUUID().replaceAll('-', ''));
+    try {
+      await c.query(`CREATE TABLE ${table} (id INT PRIMARY KEY) ENGINE=InnoDB`);
+      await metadata.query('SET SESSION autocommit = 0'); // a server default of 0
+      await metadata.configureMetadata!();
+      await metadata.query(`SHOW FULL COLUMNS FROM ${table}`); // MySQL 8 keeps this lock until the transaction ends
+      assert.equal(Number((await metadata.query('SELECT @@autocommit')).rows[0][0]), 1);
+      await c.query('SET SESSION lock_wait_timeout = 2');
+      await c.query(`ALTER TABLE ${table} ADD COLUMN extra INT`);
+    } finally {
+      await c.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+      await Promise.all([c.close(), metadata.close()]);
+    }
+  });
+
   if (e !== 'postgres') test(`${e}: a pre-savepoint deadlock requires acknowledgement before another grid edit`, async () => {
     const c = await connect();
     try {
@@ -1499,6 +1656,19 @@ END`);
       } finally {
         // Dropping the canary functions also drops the operators in public that call them.
         await d.query(`DROP SCHEMA ${schema} CASCADE`);
+      }
+    });
+
+    // PostgreSQL 13 and earlier parse this helper's body under the session search_path.
+    if (readonlyPassword) test('postgres: column types never call the information_schema length helper', async () => {
+      const helper = 'information_schema._pg_char_max_length(pg_catalog.oid, pg_catalog.int4)';
+      const c = await role('fixture_readonly', readonlyPassword);
+      await d.query(`REVOKE EXECUTE ON FUNCTION ${helper} FROM PUBLIC`);
+      try {
+        assert.deepEqual((await columns(c, 'public', 'myisam_fixture')).map(column => column.type), ['integer', 'character varying(255)']);
+      } finally {
+        await d.query(`GRANT EXECUTE ON FUNCTION ${helper} TO PUBLIC`);
+        await c.close();
       }
     });
 
@@ -1839,6 +2009,38 @@ END`);
   });
 
   if (e !== 'postgres') {
+    test(`${e}: a spatial projection is read-only and a concurrent SRID-only change survives a stale delete`, async () => {
+      const table = 'grid_spatial_' + randomUUID().replaceAll('-', '');
+      const name = d.quoteId(table);
+      const peer = await connect(), guard = await connect();
+      try {
+        await peer.setSchema(cfg.schema);
+        await d.query(`CREATE TABLE ${name} (id INT PRIMARY KEY, pt POINT NOT NULL) ENGINE=InnoDB`);
+        await d.query(`INSERT INTO ${name} VALUES (1, ST_GeomFromText('POINT(1 1)', 0))`);
+        const relation = { schema: cfg.schema, table };
+        const snapshot = await d.pinResultTable!(guard, relation);
+        assert.ok(snapshot);
+        const original = await d.query(`SELECT * FROM ${name}`);
+        await guard.close();
+        assert.match(String(await editTarget(d, original.raw, true, { ...relation, ...snapshot })), /read only.*GEOMETRY/i);
+        const partial = await editTarget(d, (await d.query(`SELECT id FROM ${name}`)).raw);
+        if (typeof partial === 'string') throw new Error(partial);
+        assert.ok(!partial.canDelete);
+
+        await peer.query(`UPDATE ${name} SET pt = ST_GeomFromText('POINT(1 1)', 4326) WHERE id = 1`);
+        // Exercise Apply independently of the read-only grid, using the target an older result would have supplied.
+        const stale: EditTarget = { ...relation, columns: ['id', 'pt'], pk: ['id'], canDelete: true };
+        const edits = buildEdits(stale, original.rows, { ...none, deletes: [0] }, d.quoteId.bind(d), d.ph.bind(d));
+        await assert.rejects(applyEdits(d, edits, undefined, stale), /GEOMETRY/);
+        const remaining = await peer.query(`SELECT ST_X(pt), ST_Y(pt), ST_SRID(pt) FROM ${name}`);
+        assert.deepEqual(remaining.rows.map(row => row.map(Number)), [[1, 1, 4326]]);
+      } finally {
+        await guard.close();
+        await peer.close();
+        await d.query(`DROP TABLE IF EXISTS ${name}`);
+      }
+    });
+
     test(`${e}: FLOAT results are read-only and fractional time columns are still checked`, async () => {
       const fixture = d.quoteId(`inexact_fixture_${randomUUID().replaceAll('-', '')}`);
       let created = false;

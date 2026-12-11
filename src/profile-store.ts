@@ -5,7 +5,7 @@ import { ConnectionActionError } from './connection-error.ts';
 import type { ConnConfig } from './drivers.ts';
 import { hasLocalStorage, syncDirectory, writePrivateFile } from './private-file.ts';
 
-type ProfileRecord = { id: string; revision: number; cfg?: ConnConfig };
+type ProfileRecord = { id: string; revision: number; cfg?: ConnConfig; retireCredentials?: true };
 type ProfileRead = ProfileRecord & { confirmed: boolean };
 type ProfileConfirmation = 'confirmed' | 'visible-only' | 'uncertain';
 type ProfilePublication = 'durable' | 'compaction-pending' | Exclude<ProfileConfirmation, 'confirmed'>;
@@ -119,6 +119,22 @@ export class ProfileStore {
     return this.current(keyFor(id)) ?? this.legacyRecord(id, legacy);
   }
 
+  /** Unconfirmed saves can leave earlier profile generations on disk. Capture
+   * their credential references before publishing a deletion can compact them. */
+  credentialGenerations(id: string, through: number) {
+    const dir = join(this.root, keyFor(id));
+    const generations = new Set<string>();
+    for (const file of entries(dir)) {
+      const match = /^([1-9]\d*)\.json$/.exec(file);
+      if (!match || Number(match[1]) > through) continue;
+      const record: Omit<ProfileRecord, 'revision'> = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+      if (record.id !== id || !record.cfg) continue;
+      const { cfg } = record;
+      if (cfg.id === id && cfg.profileRevision === Number(match[1]) && cfg.passwordKey) generations.add(cfg.passwordKey);
+    }
+    return generations;
+  }
+
   effective(record: ProfileRead) {
     const { id, revision, cfg, confirmed } = record;
     if (!cfg || confirmed) return cfg;
@@ -128,6 +144,8 @@ export class ProfileStore {
       production: cfg.production === false ? true : cfg.production,
       postgresSessionAffinity: undefined,
       mysqlCancellationRoute: undefined,
+      mysqlWriteApproval: undefined,
+      socketOwner: undefined,
     };
   }
 
@@ -178,7 +196,9 @@ export class ProfileStore {
     if (current && revision <= current.revision) throw profileConflict();
     const temporary = join(dir, `staged-${randomUUID()}`);
     try {
-      writePrivateFile(temporary, JSON.stringify({ id, cfg }));
+      // Compacted revision fences and older tombstones both contain just {id}.
+      // Only an explicit Delete may authorize credential removal without directory sync.
+      writePrivateFile(temporary, JSON.stringify(cfg ? { id, cfg } : { id, retireCredentials: true }));
       try { linkSync(temporary, join(dir, `${revision}.json`)); }
       catch (e) {
         if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw profileConflict();

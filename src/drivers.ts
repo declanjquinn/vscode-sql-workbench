@@ -5,13 +5,13 @@ import mysql from 'mysql2/promise';
 import { createConnection } from 'mysql2';
 import type { Connection as CoreConnection, FieldPacket } from 'mysql2';
 import pg from 'pg';
-import { incompleteDeleteProjection, isTransactionControl, postgresEncodingCommand, readsOnly } from './sql.ts';
+import { incompleteDeleteProjection, isTransactionControl, postgresEncodingCommand, readsOnly, requiresProductionConfirmation } from './sql.ts';
 import type { Dialect, Edit, EditTarget } from './sql.ts';
 import { limitMySqlPackets, wireLimitedResults } from './mysql-packet-limit.ts';
 import { cancelPostgres, limitPostgresMessages, postgresOptions, postgresWireConnection, resolvedPostgresTransport } from './postgres-connection.ts';
-import { effectiveSsl, hasMySqlCancellationRoute, requireApprovedTransport } from './operation-target.ts';
+import { effectiveSsl, hasMySqlCancellationRoute, mysqlProductionAccess, requireApprovedTransport, requireTrustedSocket } from './operation-target.ts';
 import { approvedCa } from './private-ca.ts';
-import { ConnectionActionError } from './connection-error.ts';
+import { ConnectionActionError, MySqlSessionMismatchError, MySqlSessionUnavailableError } from './connection-error.ts';
 import { ResultBuffer, resultBudgetBytes } from './result-budget.ts';
 
 export interface ConnConfig {
@@ -26,6 +26,10 @@ export interface ConnConfig {
   postgresSessionAffinity?: string;
   /** Endpoint identity for a MySQL/MariaDB connection verified for helper-based cancellation, or the explicit choice to close the session on Stop. */
   mysqlCancellationRoute?: string;
+  /** Only an explicit, endpoint-bound production approval enables confirmed writes. */
+  mysqlWriteApproval?: string;
+  /** The uid approved to serve this passwordless production socket, bound to its engine, path and port. */
+  socketOwner?: string;
   /** Ask before running statements that can change data, and mark the status bar. */
   production?: boolean;
   /** SecretStorage key generation. When absent, the profile ID alone identifies the password. */
@@ -71,10 +75,13 @@ export interface Driver {
    * (PostgreSQL waits forever by default), and MySQL's text-protocol metadata parameters remain safe. */
   readonly setup: string;
   configureMetadata?(local?: boolean): Promise<void>;
+  /** Observed on the authenticated SQL connection before any user statements. */
+  readonly mysqlAccount?: { role: string; loginRoles?: string };
+  readonly mysqlQueryTimeoutMs?: number;
   /** `onFetch` fires once when the first row arrives. Results retain a prefix within the optional row and byte limits.
-   * A single statement that `readsOnly` accepts stops on the server once it passes the row limit, as a LIMIT would:
-   * PostgreSQL fetches one row past it. MySQL/MariaDB can run KILL QUERY through a verified `stopHelper` session
-   * when the route has been approved for helper-based cancellation.
+   * PostgreSQL fetches one row past the row limit for a single statement accepted by `readsOnly`.
+   * MySQL/MariaDB can run KILL QUERY through a verified `stopHelper` on an approved route only for statements
+   * exempt from production confirmation, or simple reads on server-verified MySQL read-only sessions.
    * MySQL/MariaDB call `onFields` when the first result set's columns arrive: the statement has opened its tables by then. */
   query(sql: string, params?: unknown[], onFetch?: () => void, maxRows?: number, singleStatement?: boolean, maxBytes?: number, onFields?: () => void,
     stopHelper?: () => Promise<Driver>): Promise<Result>;
@@ -96,6 +103,8 @@ export interface Driver {
   postgresTableSnapshot?: (relation: { schema?: string; table: string }, verifiedAffinity: boolean) => Promise<PostgresTableSnapshot | undefined>;
   readonly postgresNeedsUtf8?: boolean;
   readonly rollbackOnLockTimeout?: boolean;
+  /** MySQL/MariaDB: whether the session reported an open transaction after its last successful command. */
+  readonly inTransaction?: boolean;
   tableObjects(schema: string, table: string, kind: TableObjectKind): Promise<string[]>;
   tableObjectDetails(schema: string, table: string, kind: TableObjectKind, name: string): Promise<ObjectDetail[]>;
   setSchema(name: string): Promise<void>;
@@ -247,16 +256,23 @@ class MySql implements Driver {
   private server: string;
   private sessionId: string;
   private cancellationRoute: boolean;
+  private readonly reporting: boolean;
+  readonly mysqlAccount?: { role: string; loginRoles?: string };
+  readonly mysqlQueryTimeoutMs?: number;
   private closed = false;
   private schemaProbes = new Map<string, boolean>();
   private pending = new Set<(e: unknown) => void>();
   readonly rollbackOnLockTimeout?: boolean;
-  constructor(c: mysql.Connection, server: string, engine: Dialect, sessionId: string, cancellationRoute: boolean, rollbackOnLockTimeout?: boolean) {
+  constructor(c: mysql.Connection, server: string, engine: Dialect, sessionId: string, cancellationRoute: boolean, rollbackOnLockTimeout?: boolean,
+    production?: MySqlProductionSession) {
     this.c = c;
     this.server = server;
     this.engine = engine;
     this.sessionId = sessionId;
     this.cancellationRoute = cancellationRoute;
+    this.reporting = production?.reporting === true;
+    this.mysqlAccount = production?.account;
+    this.mysqlQueryTimeoutMs = production?.timeoutMs;
     this.rollbackOnLockTimeout = rollbackOnLockTimeout;
     // A dropped connection is reported on the connection, never on a streaming query, which would wait forever.
     c.on('error', e => {
@@ -267,6 +283,8 @@ class MySql implements Driver {
 
   // The mysql2 promise wrapper exposes the underlying connection at runtime.
   private get core() { return (this.c as unknown as { connection: CoreConnection }).connection; }
+  // mysql2 keeps the status flags of the session's last OK or EOF packet; an ERR packet leaves them unchanged.
+  get inTransaction() { return !!((this.core as unknown as { serverStatus: number }).serverStatus & 1); } // SERVER_STATUS_IN_TRANS
 
   private operations = new Set<object>();
   private track<T>(start: () => Promise<T>): Promise<T> {
@@ -288,7 +306,8 @@ class MySql implements Driver {
     ];
     const names = limits.map(({ name }) => name);
     const values = await readSettings(this, `SHOW SESSION VARIABLES WHERE Variable_name IN (${names.map(name => `'${name}'`).join(', ')})`, names);
-    const assignments = [mysqlMetadataSqlMode];
+    // A server default of autocommit = 0 would keep each catalog read's metadata locks until the session closes.
+    const assignments = [mysqlMetadataSqlMode, 'autocommit = 1'];
     for (const { name, max, zeroMeansUnlimited } of limits) {
       const raw = values.get(name);
       if (raw === undefined) continue; // Each engine implements at most one of the two execution time limits.
@@ -300,7 +319,8 @@ class MySql implements Driver {
   }
   query(sql: string, params: unknown[] = [], onFetch?: () => void, maxRows = Infinity, singleStatement = false, maxBytes = Infinity, onFields?: () => void,
     stopHelper?: () => Promise<Driver>): Promise<Result> {
-    const stop = this.cancellationRoute && singleStatement && maxRows < Infinity && readsOnly(sql, this.engine) ? stopHelper : undefined;
+    const stop = this.cancellationRoute && singleStatement && maxRows < Infinity &&
+      (this.reporting ? readsOnly(sql, this.engine) : !requiresProductionConfirmation(sql, this.engine)) ? stopHelper : undefined;
     return this.track(() => this.runQuery(sql, params, onFetch, maxRows, false, maxBytes, onFields, stop));
   }
   queryBound(sql: string, params: unknown[], maxRows = Infinity, maxBytes = Infinity): Promise<Result> {
@@ -407,6 +427,11 @@ class MySql implements Driver {
         }
       });
       q.on('error', (e: unknown) => {
+        // Every MySQL/MariaDB ERR after the handshake carries a SQLSTATE. One without it (a MariaDB progress report,
+        // errno 65535) is not this statement's result, and the statement's later packets would answer the next command.
+        if ((e as { sqlState?: string }).sqlState === '') {
+          return this.abortWithError(new Error('The server sent a response that does not belong to this statement, so the SQL session was closed. The statement may still finish on the server. Check the database before running it again.'));
+        }
         if (killing) failure = e;
         else fail(e);
       });
@@ -511,7 +536,17 @@ class MySql implements Driver {
       }
     }
   }
-  async setSchema(name: string) { await queryCommand(this, 'USE ' + this.quoteId(name)); }
+  async setSchema(name: string) {
+    // mysql2 tracks no charset set by init_connect or by a server that ignores the handshake's, and the server would
+    // read a non-ASCII name in that charset as another schema. ASCII names read the same in every client charset.
+    if (/[^\x00-\x7f]/.test(name)) {
+      const charset = String((await fixedQuery(this, 'SELECT @@character_set_client', 1, 1)).rows[0]?.[0]);
+      if (!/^utf8(mb[34])?$/.test(charset)) {
+        throw new ConnectionActionError(`Could not select schema "${name}": the session reads SQL as ${charset}, not utf8mb4, so the server could select a different schema.`);
+      }
+    }
+    await queryCommand(this, 'USE ' + this.quoteId(name));
+  }
   async currentSchema() {
     // As bytes, so a session whose result character set cannot represent the name does not show it with `?`.
     const name = (await fixedQuery(this, 'SELECT CAST(DATABASE() AS BINARY)', 1, 1)).rows[0]?.[0];
@@ -527,19 +562,36 @@ class MySql implements Driver {
     return (r.serverStatus & 1) || !(r.serverStatus & 2) ? 'active' : 'idle';
   }
   async schemaForConfirmation(metadata: Driver): Promise<string | undefined> {
-    if (metadata === this || !(metadata instanceof MySql) || metadata.server !== this.server) {
-      throw new ConnectionActionError('Could not verify the original session schema because the metadata session reached a different MySQL server. Refusing to run a confirmation-dependent operation.');
+    if (metadata === this || !(metadata instanceof MySql)) {
+      throw new ConnectionActionError('A separate MySQL connection is required to verify the SQL session.');
     }
+    if (metadata.server !== this.server) {
+      throw new MySqlSessionMismatchError('The metadata session reached a different MySQL server. Check the connection and proxy routing before trying again.');
+    }
+    if (this.mysqlAccount && (this.mysqlAccount.role !== metadata.mysqlAccount?.role ||
+        this.mysqlAccount.loginRoles !== metadata.mysqlAccount.loginRoles)) {
+      throw new MySqlSessionMismatchError('The helper reached a different MySQL account or default role set. Check the endpoint and account mapping.');
+    }
+    const unavailable = 'Could not verify the original MySQL session. Production statements requiring confirmation need independent access to the session’s connection attributes. ROLLBACK remains available.';
     const r = await fixedQuery(metadata, `SELECT p.db, a.ATTR_VALUE
       FROM information_schema.processlist p
       JOIN performance_schema.session_account_connect_attrs a ON a.PROCESSLIST_ID = p.id
       WHERE p.id = ? AND a.ATTR_NAME = 'dbclient_session'`, 1, 2, [Number(this.c.threadId)]).catch(cause => {
+      // Missing schemas, tables or privileges can be expected on development servers.
+      // An interruption, malformed result or transport error is never permission to fall back.
+      if ([1044, 1049, 1142, 1143, 1146].includes(cause?.errno)) {
+        throw new MySqlSessionUnavailableError(unavailable, { cause });
+      }
       throw new ConnectionActionError('Could not verify the original MySQL session. Its connection attributes must be visible to confirm this operation.', { cause });
     });
-    if (r.rows.length !== 1 || r.rows[0][1] !== this.sessionId) {
-      throw new ConnectionActionError('Could not verify the original MySQL session identity. The server must expose its connection attributes to confirm this operation.');
+    if (!r.rows.length) throw new MySqlSessionUnavailableError(unavailable);
+    if (r.rows[0][1] !== this.sessionId) {
+      throw new MySqlSessionMismatchError('Could not verify the original MySQL session identity. The connection attribute belongs to a different session. Check the connection and proxy routing before trying again.');
     }
-    return r.rows[0][0] == null ? undefined : String(r.rows[0][0]);
+    const schema = r.rows[0][0];
+    if (schema === null) return;
+    if (typeof schema !== 'string' || !schema) throw new ConnectionActionError('Could not verify the current MySQL database.');
+    return schema;
   }
   async verifySessionCharset(metadata: Driver): Promise<void> {
     const unavailable = 'Cannot verify the SQL session encoding. Non-ASCII SQL requires account connection attributes, thread identifiers and per-thread character-set values.';
@@ -633,7 +685,7 @@ class MySql implements Driver {
     }, abort);
   }
   async cancel(helper?: () => Promise<Driver>): Promise<'disconnected' | undefined> {
-    // A closed socket lets the server finish and commit the statement; KILL QUERY rolls it back.
+    // A closed socket lets the server finish and commit. Even KILL QUERY can leave nontransactional changes.
     const operation = this.operations.size === 1 ? [...this.operations][0] : undefined;
     if (!operation) {
       if (!this.operations.size) return;
@@ -695,7 +747,21 @@ class Pg implements Driver {
       throw new Error('Could not verify PostgreSQL catalog wait limits.');
     }
   }
-  readonly typeExpr = "CASE WHEN character_maximum_length IS NULL THEN data_type ELSE pg_catalog.concat(data_type, '(', character_maximum_length, ')') END";
+  // character_maximum_length calls information_schema helpers whose operators PostgreSQL 13 and earlier resolve through
+  // the session search_path, so the same length is derived here from pg_catalog (character typmods include 4 header bytes).
+  readonly typeExpr = `(SELECT CASE WHEN m.typmod OPERATOR(pg_catalog.=) -1 THEN cols.data_type
+      WHEN m.typid OPERATOR(pg_catalog.=) ANY ('{1042,1043}'::pg_catalog.oid[])
+        THEN pg_catalog.concat(cols.data_type, '(', m.typmod OPERATOR(pg_catalog.-) 4, ')')
+      WHEN m.typid OPERATOR(pg_catalog.=) ANY ('{1560,1562}'::pg_catalog.oid[]) THEN pg_catalog.concat(cols.data_type, '(', m.typmod, ')')
+      ELSE cols.data_type END
+    FROM (SELECT CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd' THEN t.typbasetype ELSE a.atttypid END AS typid,
+        CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd' THEN t.typtypmod ELSE a.atttypmod END AS typmod
+      FROM pg_catalog.pg_namespace n
+      JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) n.oid
+      JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid
+      JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid
+      WHERE n.nspname OPERATOR(pg_catalog.=) cols.table_schema AND c.relname OPERATOR(pg_catalog.=) cols.table_name
+        AND a.attname OPERATOR(pg_catalog.=) cols.column_name) m)`;
   // information_schema reports NULL for the default collation as well as for non-collatable types.
   readonly collationExpr = `(SELECT co.collname
     FROM pg_catalog.pg_namespace n
@@ -841,6 +907,7 @@ class Pg implements Driver {
         resolve({
           fields: retained.omitFields ? [] : one.fields.map((x: PostgresField) => x.name), raw: retained.omitFields ? [] : one.fields,
           rows: retained.rows, truncated: retained.truncated, command: one.command, multipleResults,
+          ...(['INSERT', 'UPDATE', 'DELETE', 'MERGE'].includes(one.command) && { affected: one.rowCount ?? undefined }),
           retainedBytes: retained.retainedBytes, byteLimitReached: retained.byteLimitReached, ...noted(),
         });
       });
@@ -1006,10 +1073,73 @@ class Pg implements Driver {
   }
 }
 
+/** Only a parse refusal of the whole batch proves the session rejected the second statement. */
+export function mysqlRefusesBatches(core: CoreConnection): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const fail = (error: unknown) => { core.off('error', fail); reject(error); };
+    const invalid = () => fail(new Error('Unexpected MySQL bootstrap response.'));
+    const query = core.query({ sql: 'SELECT 1; SELECT 1' });
+    core.on('error', fail);
+    // Reject as soon as a result starts, even if a later statement returns ER_PARSE_ERROR.
+    query.once('fields', invalid);
+    query.once('result', invalid);
+    query.once('end', invalid);
+    query.on('error', error => {
+      // mysql2 can receive a header and only some column definitions before emitting 'fields'.
+      const command = query as unknown as MySqlCommand;
+      if (command.next !== command.resultsetHeader || command._resultIndex) return invalid();
+      if (!serverError(error) || error.errno !== 1064 || error.sqlState !== '42000') return fail(error);
+      query.off('end', invalid); // mysql2 emits end after reporting the error.
+      core.off('error', fail);
+      resolve();
+    });
+  });
+}
+
+type MySqlProductionSession = { account: { role: string; loginRoles?: string }; timeoutMs: number; uuid: string; reporting: boolean };
+
+// Capture authentication on this exact session before user SQL. Later probes on the user's connection
+// would replace ROW_COUNT(), FOUND_ROWS() and warnings. Never infer the user from the helper's login.
+async function prepareProductionMySql(core: CoreConnection, cfg: ConnConfig, seconds: number): Promise<MySqlProductionSession> {
+  const [row] = await mysqlBootstrapRows(core,
+    'SELECT CURRENT_USER(), VERSION(), CONNECTION_ID(), @@server_uuid, @@SESSION.max_execution_time', 5);
+  const [role, version, thread, uuid, prior] = row ?? [];
+  if (typeof role !== 'string' || !cfg.user || role.slice(0, role.lastIndexOf('@')) !== cfg.user ||
+      role.lastIndexOf('@') < 1 || role.endsWith('@')) {
+    throw new MySqlSessionMismatchError('MySQL authenticated a different account from the configured login. Review the account mapping with the database owner.');
+  }
+  if (typeof uuid !== 'string' || !uuid || !/^\d+$/.test(String(thread)) || Number(thread) !== core.threadId) {
+    throw new MySqlSessionMismatchError('The MySQL connection ID or server identity could not be verified. Use a direct or session-pinned route.');
+  }
+  if (typeof version !== 'string' || !/^\d+\./.test(version) || !/^\d+$/.test(String(prior)) || !Number.isSafeInteger(Number(prior))) {
+    throw new ConnectionActionError('Could not verify the production MySQL version or query time limit.');
+  }
+  let loginRoles: string | undefined;
+  if (parseInt(version, 10) >= 8) {
+    const roles = (await mysqlBootstrapRows(core, 'SELECT CURRENT_ROLE()', 1))[0]?.[0];
+    if (typeof roles !== 'string' || !roles) throw new ConnectionActionError('Could not verify active MySQL roles at login.');
+    loginRoles = roles;
+  }
+  const timeoutMs = (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 3600 ? seconds : 30) * 1000;
+  const cap = Math.min(Number(prior) || timeoutMs, timeoutMs);
+  if (Number(prior) !== cap) await core.promise().query(`SET SESSION max_execution_time = ${cap}`);
+  const reporting = mysqlProductionAccess(cfg) === 'read';
+  if (reporting) await core.promise().query('SET SESSION TRANSACTION READ ONLY');
+  const readOnly = parseInt(version, 10) >= 8 ? 'transaction_read_only' : 'tx_read_only';
+  const [check] = await mysqlBootstrapRows(core,
+    `SELECT @@SESSION.max_execution_time, @@SESSION.${readOnly}, CONNECTION_ID(), @@server_uuid`, 4);
+  if (!check || Number(check[0]) !== cap || (reporting && Number(check[1]) !== 1) ||
+      check[2] !== thread || check[3] !== uuid) {
+    throw new MySqlSessionMismatchError('The production MySQL session did not retain its query limits, access mode or backend. Check proxy routing.');
+  }
+  return { account: { role, loginRoles }, timeoutMs, uuid, reporting };
+}
+
 /** Open a session. `onLost` fires if the connection drops later, so the caller can forget it. */
-export async function open(cfg: ConnConfig, password: string, onLost: () => void = () => {}, signal?: AbortSignal): Promise<Driver> {
+export async function open(cfg: ConnConfig, password: string, onLost: () => void = () => {}, signal?: AbortSignal, mysqlProductionTimeoutSeconds = 30): Promise<Driver> {
   signal?.throwIfAborted();
   requireApprovedTransport(cfg, password);
+  requireTrustedSocket(cfg);
   if (cfg.engine === 'mysql' || cfg.engine === 'mariadb') {
     const sessionId = randomUUID();
     // mysql2 sends no server name for an IP host, so Node checks the certificate against "localhost": a trusted
@@ -1056,13 +1186,17 @@ export async function open(cfg: ConnConfig, password: string, onLost: () => void
         core.once('connect', connected);
         core.once('error', failed);
       });
-      // Bound both responses on the wire before mysql2 can accumulate column definitions or parse a row.
+      // Bound the bootstrap responses on the wire before mysql2 can accumulate column definitions or parse a row.
       limitResponse(16 * 1024);
+      // The server takes CLIENT_MULTI_STATEMENTS from the SSLRequest, which is sent before TLS and can be altered.
+      if (useSsl) await mysqlBootstrapQuery(() => mysqlRefusesBatches(core));
       const identity = await mysqlBootstrapQuery(() => mysqlBootstrapRows(core, 'SELECT @@hostname, @@port, @@server_id', 3));
       if (identity.length !== 1 || typeof identity[0][0] !== 'string' || !identity[0][0] ||
           !identity[0].slice(1).every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ||
             typeof value === 'string' && /^\d+$/.test(value))) throw new Error('Unexpected MySQL server identity.');
-      const server = JSON.stringify(identity);
+      const production = mysqlProductionAccess(cfg)
+        ? await mysqlBootstrapQuery(() => prepareProductionMySql(core, cfg, mysqlProductionTimeoutSeconds)) : undefined;
+      const server = JSON.stringify([identity, production?.uuid]);
       // Read the static policy before user SQL so handling an error never clears its diagnostics.
       const policy = await mysqlBootstrapQuery(() => mysqlBootstrapRows(core, "SHOW GLOBAL VARIABLES LIKE 'innodb_rollback_on_timeout'", 2)
         .then(([row]) => {
@@ -1076,7 +1210,7 @@ export async function open(cfg: ConnConfig, password: string, onLost: () => void
         }));
       signal?.throwIfAborted();
       limitResponse(Infinity);
-      return new MySql(c, server, cfg.engine, sessionId, hasMySqlCancellationRoute(cfg), policy === 'ON' ? true : policy === 'OFF' ? false : undefined);
+      return new MySql(c, server, cfg.engine, sessionId, hasMySqlCancellationRoute(cfg), policy === 'ON' ? true : policy === 'OFF' ? false : undefined, production);
     } catch (e) {
       closeMySqlSocket(c);
       throw e;
@@ -1183,6 +1317,15 @@ export function binaryColumns(engine: Dialect, raw: unknown[]): boolean[] {
   return (raw as { columnType: number; characterSet: number }[]).map(f => engine !== 'postgres' &&
     (f.columnType === 0xf2 || f.columnType === 0xff || (f.characterSet === 63 && mysqlBinary.has(f.columnType))));
 }
+
+// Check the initial projection and the locked row. mysql2 discards the SRID when decoding a geometry,
+// and the initial text protocol can return the same rounded text for distinct FLOAT values.
+function mysqlProjectionReadOnly(raw: unknown[]): string | undefined {
+  const fields = raw as FieldPacket[];
+  if (fields.some(f => f.columnType === 0xff)) return 'Read only: the result includes spatial (GEOMETRY) columns whose exact values cannot be checked before editing.';
+  if (fields.some(f => f.columnType === 0x04)) return 'Read only: the result includes FLOAT columns whose exact values cannot be checked before editing.';
+}
+
 const yesNo = (value: unknown) => String(value).toUpperCase() === 'YES' ? 'Yes' : 'No';
 
 function foreignKeyDetails(schema: string, rows: unknown[][], formatRule: (rule: unknown) => string): ObjectDetail[] {
@@ -1267,8 +1410,9 @@ export async function columns(d: Driver, schema: string, table: string): Promise
 
 const postgresTypes = pg.types.builtins;
 // Grid predicates bind displayed text. OID aliases, containers and custom types can render values as names.
+// "char" is left out: before PostgreSQL 15 it sends a high-bit byte raw, so those keys all reach the grid as U+FFFD.
 const postgresTextKeyTypes = new Set<number>([
-  postgresTypes.BOOL, postgresTypes.BYTEA, postgresTypes.CHAR, 19, // name
+  postgresTypes.BOOL, postgresTypes.BYTEA, 19, // name
   postgresTypes.INT2, postgresTypes.INT4, postgresTypes.INT8, postgresTypes.NUMERIC, postgresTypes.OID,
   postgresTypes.TEXT, postgresTypes.BPCHAR, postgresTypes.VARCHAR, postgresTypes.UUID, postgresTypes.JSONB,
   postgresTypes.BIT, postgresTypes.VARBIT, postgresTypes.PG_LSN,
@@ -1276,12 +1420,35 @@ const postgresTextKeyTypes = new Set<number>([
   postgresTypes.DATE, postgresTypes.TIME, postgresTypes.TIMETZ, postgresTypes.TIMESTAMP, postgresTypes.TIMESTAMPTZ,
 ]);
 
-function postgresKeyReadOnly(types: (number | undefined)[]): string | undefined {
+// These server encodings convert different stored strings to the same UTF-8 text, so a text key can select another row.
+const postgresManyToOneEncodings = ['EUC_JP', 'EUC_JIS_2004', 'EUC_TW'];
+const postgresEncodedKeyTypes = new Set<number>([postgresTypes.TEXT, postgresTypes.BPCHAR, postgresTypes.VARCHAR, postgresTypes.JSONB, 19]);
+
+async function postgresKeyReadOnly(d: Driver, types: (number | undefined)[]): Promise<string | undefined> {
   if (types.includes(postgresTypes.FLOAT4) || types.includes(postgresTypes.FLOAT8)) {
     return 'Read only: a floating-point primary key cannot be matched exactly from its displayed text.';
   }
   if (types.some(type => type === undefined || !postgresTextKeyTypes.has(type))) {
     return 'Read only: this PostgreSQL primary key type cannot be matched reliably from its displayed text.';
+  }
+  if (types.some(type => postgresEncodedKeyTypes.has(type!)) &&
+      postgresManyToOneEncodings.includes(String((await fixedQuery(d, 'SHOW server_encoding', 1, 1)).rows[0]?.[0]))) {
+    return 'Read only: this database encoding can show two different text keys the same.';
+  }
+}
+
+// Renaming a schema does not wait for table locks, so a role that can rename this one could put another relation
+// under the table's name between Apply statements. Trust only owners who could already change the table, own the
+// database (PostgreSQL's own schema advice already trusts it) or act as the current user.
+async function postgresSchemaReadOnly(d: Driver, oid?: number): Promise<string | undefined> {
+  const { rows } = await fixedQuery(d, `SELECT 1 FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+    JOIN pg_catalog.pg_database db ON db.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+    WHERE c.oid OPERATOR(pg_catalog.=) $1 AND (n.nspowner OPERATOR(pg_catalog.=) pg_catalog.to_regrole('pg_database_owner')
+      OR pg_catalog.pg_has_role(n.nspowner, c.relowner, 'MEMBER') OR pg_catalog.pg_has_role(n.nspowner, db.datdba, 'MEMBER')
+      OR pg_catalog.pg_has_role(n.nspowner, CURRENT_USER, 'MEMBER'))`, 1, 1, [oid]);
+  if (rows.length !== 1) {
+    return 'Read only: another role owns this table’s schema and could put a different table under its name while edits are applied. Use the SQL editor.';
   }
 }
 
@@ -1297,13 +1464,15 @@ export async function editTarget(
     const version = await standalonePostgresVersion(d, src.tableOid);
     if (!version) return postgresInheritanceReadOnly;
     if (postgres && (postgres.oid !== src.tableOid || postgres.version !== version)) return 'Read only: the PostgreSQL catalog changed while the result was being read.';
+    const schemaReadOnly = await postgresSchemaReadOnly(d, src.tableOid);
+    if (schemaReadOnly) return schemaReadOnly;
   }
   const pk = await primaryKey(d, src.schema, src.table);
   if (!pk.length) return 'Read only: the selected table has no primary key.';
   if (!pk.every(k => src.columns.includes(k))) return 'Read only: the result does not include the primary key. Select all primary key columns to edit these rows.';
   if (d.engine === 'postgres') {
     const fields = raw as PostgresField[];
-    const readOnly = postgresKeyReadOnly(pk.map(key => fields[src.columns.indexOf(key)]?.dataTypeID));
+    const readOnly = await postgresKeyReadOnly(d, pk.map(key => fields[src.columns.indexOf(key)]?.dataTypeID));
     if (readOnly) return readOnly;
   }
   const target: EditTarget = { ...src, pk };
@@ -1319,9 +1488,9 @@ export async function editTarget(
       }
     }
     if (mysqlProof && !target.mysqlTableId) return unverifiedMySqlTable;
+    const readOnly = mysqlProjectionReadOnly(raw);
+    if (readOnly) return readOnly;
     const types = (raw as { columnType: number }[]).map(f => f.columnType);
-    // The first read uses the text protocol, which can return the same rounded text for distinct FLOAT values.
-    if (types.includes(0x04)) return 'Read only: the result includes FLOAT columns whose exact values cannot be checked before editing.';
     // TIMESTAMP (0x07), TIME (0x0b) and DATETIME (0x0c) come back without trailing fraction zeros.
     if (types.includes(0x07)) {
       if (!timestampOffset) return mysqlTimestampReadOnly;
@@ -1352,6 +1521,7 @@ const deadlockRollback = 'The server rolled back the entire MySQL/MariaDB transa
 const timeoutRollback = 'The lock wait timed out. The server may have rolled back the entire MySQL/MariaDB transaction, including earlier uncommitted work. Check the transaction before proceeding.';
 const deadlineRollback = 'The grid Apply deadline expired and its SQL session was closed. The server may have rolled back the entire transaction, including earlier uncommitted work. Check the transaction before proceeding.';
 const sessionClosedRollback = 'The grid Apply session was closed before rollback could be confirmed. The server may have rolled back the entire transaction, including earlier uncommitted work. Check the transaction before proceeding.';
+const routineRollback = 'A stored routine or block failed or ended the open MySQL/MariaDB transaction. Its handler may have hidden a deadlock or run ROLLBACK, so earlier uncommitted work may be lost and later statements may autocommit. Check the transaction before proceeding.';
 const rollbackNotices = new WeakMap<Driver, string>();
 export const transactionRollbackNotice = (d: Driver) => rollbackNotices.get(d);
 export const acknowledgeRollback = (d: Driver) => rollbackNotices.delete(d);
@@ -1382,6 +1552,15 @@ export function recordStatementRollback(d: Driver, error: unknown) {
   return notice;
 }
 
+/** A CALL, DO, EXECUTE or compound block that started in an open MySQL/MariaDB transaction. Its handler can hide a
+ * deadlock or run ROLLBACK, so no rollback errno reaches the client: gate on the transaction state instead. */
+export function recordRoutineRollback(d: Driver, error?: unknown) {
+  // An ERR packet carries no status flags, so a failed routine may have ended the transaction too.
+  if (error ? !serverError(error) : d.inTransaction !== false) return;
+  rollbackNotices.set(d, routineRollback);
+  return routineRollback;
+}
+
 type EditTable = Pick<EditTarget, 'schema' | 'table'>;
 
 const unverifiedMySqlTable = 'Read only: the original InnoDB table identity and columns could not be verified. Use the SQL editor to review this grid write.';
@@ -1395,8 +1574,11 @@ const sqlState = (e: unknown) => {
 export const statementCompletionUnknown = (e: unknown) => sqlState(e) === '40003';
 export const serverError = (e: unknown) => {
   if (!e || typeof e !== 'object') return false;
-  const value = e as { severity?: string; fatal?: boolean };
+  const value = e as { severity?: string; fatal?: boolean; errno?: number };
   if (value.fatal || value.severity === 'FATAL' || value.severity === 'PANIC') return false;
+  // Servers do not use client-library errnos (2000-2999), and MariaDB's 1927 means the connection was killed. A MySQL
+  // proxy can relay either as an ERR packet after losing its backend, on a client connection it keeps open.
+  if (value.errno !== undefined && (value.errno >= 2000 && value.errno <= 2999 || value.errno === 1927)) return false;
   const state = sqlState(e);
   return !!state && /^[A-Z0-9]{5}$/.test(state) && !state.startsWith('08') && state !== '40003';
 };
@@ -1559,6 +1741,8 @@ async function ensurePostgresTable(d: Driver, target: EditTarget, deleting: bool
   // Planning the probe below runs a swapped-in view's IMMUTABLE functions as this user, so check the name first.
   const same = await fixedQuery(d, 'SELECT 1 WHERE pg_catalog.to_regclass($1) OPERATOR(pg_catalog.=) $2::pg_catalog.oid', 1, 1, [name, target.tableOid]);
   if (same.rows.length !== 1) throw changed();
+  const schemaReadOnly = await postgresSchemaReadOnly(d, target.tableOid);
+  if (schemaReadOnly) throw new Error(schemaReadOnly);
   if (deleting && !await completeProjection(d, target)) throw changed();
   // RowDescription uses the server's resolved relation and attributes even in a repeatable-read transaction.
   const projection = deleting ? '*' : target.columns.map(column => d.quoteId(column)).join(', ');
@@ -1571,7 +1755,7 @@ async function ensurePostgresTable(d: Driver, target: EditTarget, deleting: bool
   const fieldsById = new Map(fields.filter(field => field.tableID === target.tableOid).map(field => [field.columnID, field]));
   const projected = target.columnIds.map(id => fieldsById.get(id));
   if (fields.length !== target.columns.length || projected.some((field, i) => field?.name !== target.columns[i])) throw changed();
-  const readOnly = postgresKeyReadOnly(target.pk.map(key => projected[target.columns.indexOf(key)]?.dataTypeID));
+  const readOnly = await postgresKeyReadOnly(d, target.pk.map(key => projected[target.columns.indexOf(key)]?.dataTypeID));
   if (readOnly) throw new Error(readOnly);
   const version = await standalonePostgresVersion(d, target.tableOid);
   if (!version) throw new Error(postgresInheritanceReadOnly);
@@ -1618,8 +1802,16 @@ async function ensureWritable(d: Driver, target: EditTarget): Promise<void> {
   if (d.engine !== 'mysql' && d.engine !== 'mariadb') return;
   const readOnlySettings = ['tx_read_only', 'transaction_read_only', 'read_only', 'super_read_only'];
   const charsetSettings = ['character_set_client', 'character_set_connection', 'character_set_results'];
-  const names = [...readOnlySettings, ...charsetSettings, 'time_zone'];
-  const values = await readSettings(d, `SHOW VARIABLES WHERE Variable_name IN (${names.map(name => `'${name}'`).join(', ')})`, names);
+  const integritySettings = ['foreign_key_checks', 'unique_checks', 'check_constraint_checks'];
+  const names = [...readOnlySettings, ...charsetSettings, 'time_zone', ...integritySettings];
+  const values = await readSettings(d, `SHOW SESSION VARIABLES WHERE Variable_name IN (${names.map(name => `'${name}'`).join(', ')})`, names);
+  for (const name of integritySettings) {
+    // Only MariaDB provides check_constraint_checks. Also enforce it if a MySQL profile reaches MariaDB.
+    if (name === 'check_constraint_checks' && d.engine === 'mysql' && !values.has(name)) continue;
+    if (!/^(?:on|1)$/i.test(values.get(name) ?? '')) {
+      throw new ConnectionActionError(`Grid edits are disabled because the SQL session could not confirm that ${name} is enabled.`);
+    }
+  }
   // character_set_results matters too: lossy displayed keys (`??`) would match a different row.
   if (charsetSettings.some(name => values.get(name) !== 'utf8mb4')) {
     throw new Error(`${converted} Run SET NAMES utf8mb4 or use the SQL editor.`);
@@ -1783,11 +1975,15 @@ async function ensureMySqlTable(d: Driver, table: Pick<EditTarget, 'schema' | 't
     throw new ConnectionActionError('Grid edits are disabled. This table needs a verified transactional storage engine. Check its engine before editing.');
   }
   // Keys are matched by their displayed text: a byte that utf8mb4 results cannot represent shows as `?`, like a real `?`.
-  const charsets = await metadataQuery(d, 'SELECT COLUMN_NAME, CHARACTER_SET_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+  const charsets = await metadataQuery(d, 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
     [table.schema, table.table]);
   const lossy = charsets.rows.some(([name, charset]) => table.pk.includes(String(name)) && charset != null &&
     !/^(utf8mb4|utf8mb3|utf8|latin1|ucs2|utf16|utf16le|utf32)$/i.test(String(charset)));
   if (lossy) throw new ConnectionActionError('Read only: the primary key uses a character set that can make different keys look identical. Use the SQL editor.');
+  // The ENUM error value (index 0) prints like a '' label, and a SET '' member makes {''} print like the empty set.
+  const emptyMember = charsets.rows.some(([name, , type]) => table.pk.includes(String(name)) &&
+    /^(enum|set)\(/i.test(String(type)) && /[(,]''[,)]/.test(String(type)));
+  if (emptyMember) throw new ConnectionActionError('Read only: the primary key has an ENUM or SET value that shows the same as another key. Use the SQL editor.');
   let triggers: Result;
   try {
     triggers = await fixedQuery(d,
@@ -1899,8 +2095,9 @@ export async function applyEdits(
       stop();
       if (e.check) {
         verify?.();
-        // Same driver conversions on both reads, so equal rows serialise identically. Values are always bound.
-        const { rows } = await fixedQuery(d, lockCheckSql(d, e.check.sql), 1, e.check.row.length, e.check.params, resultBudgetBytes);
+        const { rows, raw } = await fixedQuery(d, lockCheckSql(d, e.check.sql), 1, e.check.row.length, e.check.params, resultBudgetBytes);
+        const readOnly = mysql && mysqlProjectionReadOnly(raw);
+        if (readOnly) throw new ConnectionActionError(readOnly);
         if (rows.length !== 1 || compared(rows[0]) !== compared(e.check.row)) {
           throw new Error(`Rolled back: the row no longer matches the result grid. It changed since it was read, or its cells come from different rows (e.g. a self-join). Run the query again before editing.\n${e.sql}`);
         }
@@ -1925,6 +2122,7 @@ export async function applyEdits(
     await restorePostgresWait?.();
     budget.setPhase('commit');
     stop();
+    verify?.();
     finalizing = true;
     result = await queryCommand(d, savepoint ? `RELEASE SAVEPOINT ${savepoint}` : mysql ? 'COMMIT AND NO CHAIN NO RELEASE' : 'COMMIT');
   } catch (e) {

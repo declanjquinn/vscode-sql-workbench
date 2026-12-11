@@ -2,8 +2,23 @@
 
 A VS Code client for MySQL, MariaDB and PostgreSQL. Browse schemas and tables, run SQL, and view, edit or export results.
 
-This README describes what the extension does to a server you connect it to, so you can decide whether to point it at a
-production database. Each statement here describes the current code; the source file is named where it helps.
+### Production MySQL checklist
+
+1. Verify the extension ID and package on the machine running the [VS Code extension host](https://code.visualstudio.com/api/advanced-topics/extension-host).
+   Use a trusted workspace, approved extensions and persistent profile storage. See *Connections and transport*.
+2. Use a dedicated login with the smallest set of grants you need. For diagnostics, prefer a reporting replica
+   with writes blocked on the server. Grant access to specific base tables or reviewed views. A
+   [definer view can invoke a function with privileges beyond the reader's](https://dev.mysql.com/doc/refman/8.4/en/create-view.html).
+3. Restrict network access to the approved route. [Require encrypted TCP connections on MySQL](https://dev.mysql.com/doc/refman/8.4/en/using-encrypted-connections.html)
+   with `REQUIRE SSL` or an equivalent server rule. Verify the TLS hostname and any private CA with the database owner.
+4. Choose **Production → Yes** for read-only access. Rehearse the same grants and route on staging, including after
+   a planned failover. Check the authenticated MySQL account and roles against the intended grants. Production table
+   reads need a second connection that can independently identify the SQL session. See *Managed MySQL staging check*.
+5. Restart VS Code and verify the saved target, login and read-only status. Resolve any unexpected recovery or
+   storage warning before using real data. Leave `dbClient.recordProductionSql` off. Clear results and disconnect
+   when finished. Apply your data retention policy to saved SQL, copied results and exports separately.
+6. Use selective indexed filters and an explicit SQL `LIMIT`. Even a [limited query can sort many rows](https://dev.mysql.com/doc/refman/8.4/en/limit-optimization.html).
+   Check the production timeout in *Session limits and cancellation*.
 
 ## Connections and transport
 
@@ -18,12 +33,16 @@ Transport rules (`requireApprovedTransport` in `src/operation-target.ts`, `open`
 - **TLS** is on by default for remote hosts. A remote connection without TLS is refused.
 - **Production TCP** connections require TLS even on a local address, because a local port can be an SSH tunnel or a
   proxy. A production Unix socket needs an explicit SSL choice. Without TLS it may only use an empty password.
+  It must then be a socket, not a link, in a directory that other accounts cannot change, and its owner must be
+  root, you, or an account you approve when you choose Production in Edit Connection. Every connection checks this again.
 - **Verification**: TLS always checks the certificate chain and the host name. MySQL/MariaDB connections pass
   `verifyIdentity` to mysql2. PostgreSQL connections use `rejectUnauthorized` and Node's host name check.
 - **IP addresses and forwarded ports**: for a MySQL/MariaDB host given as an IP address, enter the DNS name on the
   server certificate as the *TLS certificate hostname*. When that name differs from the host, the TCP connection goes
-  to the host and port while TLS verifies the certificate name. The PostgreSQL driver does the same. MySQL/MariaDB TLS
-  over a Unix socket is refused.
+  to the host and port while TLS verifies the certificate name. You can also specify the certificate name for
+  a DNS endpoint. Changing the host, port or engine clears the previous override. Check the address and certificate
+  name shown before supplying a password. PostgreSQL also supports IP certificates. MySQL/MariaDB TLS over a Unix
+  socket is refused.
 - **Private CA**: you can choose a PEM file, see its SHA-256 fingerprint and approve it. On every connection the file
   is read again (at most 1 MiB, regular files only) and must still match the approved fingerprint. It is then the only
   trusted issuer. MySQL/MariaDB connections with a private CA are refused while the VS Code settings
@@ -35,22 +54,64 @@ Passwords are kept in VS Code SecretStorage, never in settings or profile files.
 engine, host, port, user, TLS settings and CA fingerprint it was entered for. If any of these change, the password must
 be entered again. The other profile fields are stored as files in the extension's global storage.
 
+**Delete Connection** removes and checks all known password versions for that profile in this extension's
+SecretStorage, including on Windows and volumes where directory sync is unavailable. This is irreversible even if
+storage recovery brings a profile back. Ordinary profile edits may still retain previous credentials until the
+new settings are confirmed on disk. If removal cannot be verified, reload VS Code to retry cleanup and rotate
+or revoke the affected password on the server.
+
+**Packages and migration.** SecretStorage and global storage belong to the extension ID
+`declanjquinn.vscode-sql-workbench`. For published releases, verify the exact download with
+`gh attestation verify <package.vsix> --repo declanjquinn/vscode-sql-workbench` before installation. For local
+acceptance builds, run `sha256sum --check --strict dist/tested-vsix.sha256` in the checkout to check that the file
+matches the local test run. A local checksum alone cannot establish who published a package. Avoid unverified
+Marketplace updates with the same ID.
+
+Earlier builds used `local.vscode-sql-workbench`. Remove old connections in the old extension, uninstall it,
+then install the verified package and recreate the profiles. The new ID cannot delete passwords held by the old
+extension. Old builds may have kept credentials after deletion. Rotate or revoke those credentials on the server.
+
 ## Production profiles
+
+**MySQL access in 0.0.3.** Existing production profiles and new profiles marked **Yes** default to read-only.
+The status bar shows **Production · Read-only**. The driver sets and checks
+[READ ONLY on the MySQL session](https://dev.mysql.com/doc/refman/8.4/en/set-transaction.html) before use.
+The editor permits reporting SELECTs, including aggregates and read-only CTEs, simple SHOW and USE, and ROLLBACK.
+It refuses writes, locking reads, SELECT INTO, session changes such as SET, optimizer hints and ambiguous SQL.
+Results stay read-only and skip grid-edit metadata checks. Keep the server login restricted even in this mode.
+
+For maintenance on a verified direct or session-pinned route, **Edit Connection → Production → Yes, allow confirmed writes**
+enables the existing confirmations and grid checks. This requires successful session verification when testing the profile.
+The choice applies to one login, endpoint, TLS identity and database. Switching modes retires open sessions.
+Finish any pending work first. The ordinary **Yes** choice returns to reporting mode. If the extension cannot
+verify profile storage, write approval expires when the reviewing host closes. The next host defaults to read-only.
+
+MySQL verifies `CURRENT_USER()` on the original connection, refuses a username that differs from the configured login,
+and reads `CURRENT_ROLE()` on MySQL 8 and later. Statement and grid approvals show the authenticated account and
+the [roles active at login](https://dev.mysql.com/doc/refman/8.4/en/roles.html). Later role changes in write mode
+can change effective privileges. The extension avoids running identity probes between user statements because
+they would replace diagnostics. Each helper must agree on server identity, account and login roles.
 
 Marking a profile **Production** does the following:
 
 - Statements that may change data ask for confirmation before they run (see *Statement guards*). The confirmation names
   the connection, host and port, TLS certificate name, configured login, and the current database (MySQL/MariaDB) or
-  database and schema (PostgreSQL). For MySQL/MariaDB, the current database is read from the server, not from local
-  state: through a second session where Performance Schema allows it, otherwise on the SQL session itself (see
-  *Degraded servers*). After you approve, the target is read again before dispatch. If it changed, the statement is
-  not sent.
+  database and schema (PostgreSQL). For MySQL/MariaDB, a separate session verifies the current database and session
+  identity through Performance Schema before and after confirmation. If verification fails or the target changes,
+  the statement is refused. Rollback remains available (see *Degraded servers*).
+- A saved profile change during a run stops further statements, even if another window switches Production off and
+  back on. If a profile was edited, run the query from the editor again before refreshing or applying an old result.
 - MySQL/MariaDB statements that may implicitly commit earlier work (DDL, `LOCK TABLES`, `SET autocommit = 1`, `CALL`
   and others, per `mayImplicitlyCommit` in `src/sql.ts`) carry a warning in the confirmation.
-- Query History hides production SQL text and server messages unless `dbClient.recordProductionSql` is on. Recognised
-  credential statements are always hidden.
-- If a failed MySQL/MariaDB write may have partly applied (nontransactional tables, routines), the next write to that
-  endpoint must first be acknowledged. The marker survives a VS Code restart.
+- Query History hides production SQL text and server messages unless `dbClient.recordProductionSql` is on.
+  Recognised credential statements stay hidden. Numeric write counts, including zero, remain visible when available.
+- Disconnect clears that connection's production result tabs and drafts in this window. Deleting the profile
+  or replacing its target or credentials clears them across windows sharing that storage. Closing a SQL tab or
+  losing a network connection can leave results available. Use Clear Query Results to remove them. Query History,
+  saved SQL documents and exported files have separate lifecycles.
+- If a failed or interrupted MySQL/MariaDB query may have partly applied, you must acknowledge it before the
+  next potentially effectful query or grid write to that endpoint. This includes reading a view that can run
+  server code. The marker survives a VS Code restart.
 - Grid Apply is limited to 12 changes per batch, shows each statement with its values, and requires the stronger table
   proof described under *Editing results in the grid*.
 - **PostgreSQL**: unless the profile's *PostgreSQL session mode* is set to *Verified direct or isolated session pool*,
@@ -59,13 +120,9 @@ Marking a profile **Production** does the following:
   statement on a different backend than the one checked.
 - The status bar turns to the warning colour and shows `Production`.
 
-It does **not**:
-
-- make the session read-only, wrap statements in a transaction, or restrict what a confirmed statement can do. The login
-  keeps all of its privileges. Use a login with only the grants you need.
-- check privileges, row counts or query plans before asking.
-- protect against other clients, or against a non-production profile that points at the same server. A profile marked
-  No asks only before high-risk SQL (see *Statement guards*) and runs everything else without asking.
+Production confirmations do not audit grants, estimate affected rows, check plans or wrap statements in a transaction.
+MySQL profiles with confirmed writes, MariaDB profiles and PostgreSQL profiles retain the login's normal access.
+Other clients and profiles have their own settings. A profile marked **No** asks only before high-risk SQL.
 
 ### Statement guards
 
@@ -75,10 +132,10 @@ On a production profile, only these run without a confirmation:
 - `SHOW ...`, and `USE ...` on MySQL/MariaDB;
 - a `SELECT` whose select list contains only literals, such as `SELECT 1` or `SELECT 'a' AS x, NULL`.
 
-Everything else asks first. That includes every `SELECT` that reads a table, because a view or function can run code.
+Other permitted statements ask first. That includes every `SELECT` that reads a table, because a view or function can run code.
 It also includes any statement with a parenthesis other than a CTE body, a locking clause (`FOR UPDATE`,
 `LOCK IN SHARE MODE`), `INTO`, a MySQL `:=` assignment, a MariaDB `.nextval`, and any text the lexer cannot read with
-certainty. Select Rows on a production profile therefore asks too.
+certainty, such as a MariaDB MSSQL-mode `[bracket]` name. Select Rows on a production profile therefore asks too.
 
 On any profile, refreshing a result whose statement is not read-only asks before re-running it. Run All refuses a
 script whose statement boundaries are uncertain, for example after a stored program without `DELIMITER`.
@@ -91,23 +148,26 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
 - On any other profile, Run Statement, Run Selection or All (once for each such statement in a batch) and Refresh show
   a confirmation with the connection, host, login, database and the exact SQL before anything is sent. Other
   statements on those profiles still run without a prompt.
-- SQL the lexer cannot fully read (backslash escapes in strings, MySQL `/*! */` comments, several statements in one
-  run) is treated as high-risk if it contains any of those four keywords.
+- SQL the lexer cannot fully read (backslash escapes in strings, MySQL `/*! */` comments, MariaDB `[bracket]` names,
+  several statements in one run) is treated as high-risk if it contains any of those four keywords.
 - Not inspected: SQL run indirectly through `CALL`, `DO`, `EXECUTE`, functions or triggers; `MERGE`;
   `ALTER TABLE ... DROP COLUMN`; and a `WHERE` that matches every row, such as `WHERE 1 = 1`.
 
 ## How statements run
 
 - **One statement per dispatch.** Run All splits the text and sends statements one at a time, each with its own
-  confirmation where required, and stops at the first error. mysql2 runs with `multipleStatements: false`. PostgreSQL
-  statements are sent on the extended protocol, which accepts one statement.
-- **Autocommit is left at the server default.** The extension never sets it. `BEGIN`, `COMMIT` and `ROLLBACK` are yours.
-  Grid Apply is the exception (see below).
+  confirmation where required, and stops at the first error. mysql2 runs with `multipleStatements: false`. The server
+  reads that setting from the part of the handshake sent before TLS, so a MySQL/MariaDB TLS session is used only after
+  the server rejects the entire two-statement check with parse error 1064 and SQLSTATE `42000`. Any preceding
+  result or other error closes the connection. PostgreSQL uses the extended protocol, which accepts one statement.
+- **Autocommit is left at the server default.** Where the profile allows transaction management, you control
+  `BEGIN`, `COMMIT` and `ROLLBACK`. Grid Apply is the exception (see below).
 - **Sessions.** SQL files without a bound target share one session per connection. A *Shared SQL session* note in
   confirmations shows that other editors share its transaction. A query tab opened from the Schemas view (New Query,
   Select Rows) is bound to a connection and schema by a `-- SQL Workbench bound query <token>` line and gets its own
   session. Schema browsing, completion and grid checks use separate metadata sessions, so they never touch your
-  transaction or diagnostics. Those sessions cap lock waits at 5 seconds and statements at 5 seconds (MySQL
+  transaction or diagnostics. MySQL/MariaDB metadata sessions turn autocommit on, so they hold no lock between
+  requests. Those sessions cap lock waits at 5 seconds and statements at 5 seconds (MySQL
   `max_execution_time`, MariaDB `max_statement_time`, PostgreSQL `statement_timeout` in a `BEGIN READ ONLY`
   transaction).
 - **Lost connections.** A dropped session is not silently replaced. The next run reports once that the connection was
@@ -116,19 +176,25 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
   way. Closing a query tab, saving it under a new name, or reloading VS Code ends its session, and the next run in that
   file reports it. Both drivers enable TCP keepalive after 10 seconds so a silently dead connection is noticed.
 - **Rollbacks.** A MySQL/MariaDB deadlock, full lock table or snapshot conflict rolls back the whole transaction. A lock
-  wait timeout may too, unless `innodb_rollback_on_timeout` was read as `OFF`. The next statement on that session must
-  first be acknowledged.
+  wait timeout may too, unless `innodb_rollback_on_timeout` was read as `OFF`. A stored routine's handler can hide this
+  or run its own `ROLLBACK`, so a `CALL`, `DO`, `EXECUTE` or compound block that fails inside an open transaction, or
+  returns with it closed, counts the same way. The next statement on that session must first be acknowledged.
 
 ### Session limits and cancellation
 
-- **Row limit** (`dbClient.rowLimit`, default 1000, 0 for none): each result shows at most this many rows. Later rows
-  are discarded and the history entry says so. For a single statement that `readsOnly` accepts, the server also stops:
-  PostgreSQL fetches one row past the limit and closes the portal. MySQL/MariaDB stop with `KILL QUERY` only when the
-  profile's *Query cancellation* is set to *Verified cancellation routing*. Otherwise the server runs the read to the
-  end and sends every row, the rest are dropped, and the history entry says "The server still sent every row"; add
-  `LIMIT` to stop it on the server. Select Rows adds `LIMIT 1000` and has its own per-tab limit. The extension does
-  not set `sql_select_limit`: it would also cut `SELECT ... INTO OUTFILE` and `SHOW` output short, and setting it
-  around each read would reset `ROW_COUNT()` and, on MySQL, clear `SHOW WARNINGS`.
+- **Production MySQL timeout** (`dbClient.mysqlProductionTimeoutSeconds`, default 30) sets the ceiling for the
+  session's [max_execution_time](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_max_execution_time),
+  preserving a shorter server value. MySQL applies it to eligible read-only SELECTs. The editor also requests Stop
+  after this duration for each dispatched statement, including writes. If cancellation has not finished after
+  another 10 seconds, the extension closes the connection. Cancellation cannot guarantee rollback. Verify the
+  outcome independently before retrying interrupted work.
+- **Row limit** (`dbClient.rowLimit`, default 1000, 0 for none) caps displayed rows. With verified cancellation routing,
+  production MySQL reporting sessions also request `KILL QUERY` when simple table reads exceed the limit.
+  Other MySQL/MariaDB sessions only request automatic cancellation for statements exempt from production
+  confirmation, such as simple `SHOW` queries. Views may have side effects. Without a successful stop, extra
+  rows are discarded while the query runs. Select Rows adds `LIMIT 1000` and has its own per-tab
+  limit. Use SQL `LIMIT` to bound the rows the server sends for other queries. PostgreSQL can fetch one extra row
+  and close the portal for simple reads. The extension leaves `sql_select_limit` unchanged.
 - **Result budget**: all results of one Run share an 8 MiB budget (`src/result-budget.ts`). It is measured as estimated
   in-memory size, not wire bytes. When it is reached, later rows are dropped (*batch data limit 8 MiB*). A result whose
   column metadata alone exceeds it is discarded. MySQL/MariaDB responses may declare at most 10,000 column or
@@ -142,8 +208,8 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
   server then rolls back its open transaction.
 - **Stop**: PostgreSQL sends a cancel request. Each MySQL/MariaDB profile records what Stop does, and a new or edited
   profile must choose. *Verified cancellation routing* opens a helper session, confirms that the target thread carries
-  this session's connection attribute, and runs `KILL QUERY`, so the statement stops and your session and transaction
-  stay open. If that takes more than 10 seconds, the connection is closed. *Close this session only* closes the
+  this session's connection attribute, and runs `KILL QUERY`. Nontransactional changes can survive cancellation.
+  If verification fails or the request takes more than 10 seconds, the connection is closed. *Close this session only* closes the
   connection. **The server may still finish and commit a statement whose connection was closed**, and any open
   transaction is rolled back. A second Stop always closes the connection. Profiles saved before this choice existed
   keep closing the session, and say so once per window the first time you run SQL on one.
@@ -158,7 +224,8 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
 ## Server requirements and grants
 
 **MySQL/MariaDB.** On connect, the driver reads `@@hostname`, `@@port` and `@@server_id`, and
-`SHOW GLOBAL VARIABLES LIKE 'innodb_rollback_on_timeout'`. Each session sends a connection attribute
+`SHOW GLOBAL VARIABLES LIKE 'innodb_rollback_on_timeout'`. A TLS session first sends `SELECT 1; SELECT 1`, which
+the server must refuse. Each session sends a connection attribute
 `dbclient_session=<random UUID>`. Several checks find the original session from a second session with the same login,
 and require that second session to reach the same `@@hostname`/`@@port`/`@@server_id`:
 
@@ -173,7 +240,15 @@ ships with it off (`performance_schema=ON` in the server config). The login need
 columns, and nothing broader, to a restricted fixture user. MySQL and MariaDB show the InnoDB `information_schema`
 tables only to logins with the global `PROCESS` privilege, so without it results are not proven and grids on
 production or remote profiles stay read-only. When a profile is saved as
-Production, the connection test runs `schemaForConfirmation` and warns if it fails.
+Production, the connection test runs `schemaForConfirmation`. A missing independent check blocks confirmed
+MySQL writes and prompts before saving a restricted profile. Production MySQL also checks that the server's
+`CONNECTION_ID()` matches the connection handshake, and compares `@@server_uuid` between sessions.
+
+Keep `PROCESS` and `TRIGGER` off reporting accounts. The [MySQL privilege reference](https://dev.mysql.com/doc/refman/8.4/en/privileges-provided.html)
+explains the additional visibility and trigger-management rights they grant. Restrict Performance Schema grants
+to the columns needed. Review [thread visibility](https://dev.mysql.com/doc/refman/8.4/en/performance-schema-threads-table.html)
+and [session variable visibility](https://dev.mysql.com/doc/refman/8.4/en/performance-schema-system-variable-tables.html)
+before enabling the optional non-ASCII checks on shared servers.
 
 **PostgreSQL.** No special grants. Metadata comes from `pg_catalog` and `information_schema`. Stop opens a connection
 to the same endpoint and sends the protocol cancel request. Set *PostgreSQL session mode* to *Verified* only for a
@@ -181,24 +256,25 @@ direct server or a pool that gives each client its own backend and resets it bef
 
 ### Degraded servers
 
-- Without the `session_account_connect_attrs` access above (Performance Schema off or restricted, or a proxy that
-  hides the session), a MySQL/MariaDB confirmation reads the database on the SQL session itself with
-  `SELECT CAST(DATABASE() AS BINARY)`: once before the confirmation and again just before the statement is sent, and
-  the statement is refused if the two differ. The confirmation says when this happened. The database shown is still
-  the one that session runs the statement in, but the previous statement's `ROW_COUNT()` and `FOUND_ROWS()`, and on
-  MySQL its warnings, are replaced, even if you cancel. Statements that need no confirmation are not affected.
-- Still unavailable without that access: Stop with verified routing cannot confirm the target and closes the
-  connection instead, and production or remote result grids are read-only. The connection test warns about this
-  before saving a Production profile.
+- If a second connection cannot see the SQL session through `session_account_connect_attrs`, production
+  MySQL/MariaDB refuses statements requiring a database check, including Select Rows, writes and COMMIT.
+  Simple scalar checks, `SHOW WARNINGS` and `ROLLBACK` remain available. Reading the database on the SQL session
+  would replace the user's `ROW_COUNT()`, `FOUND_ROWS()` and warnings, which can change a later write.
+- A different server or a conflicting connection attribute stops verification. For a **non-production** profile
+  with missing metadata visibility, a confirmation can still read the database on the SQL session itself.
+  The confirmation discloses the resulting loss of diagnostics, even if you cancel.
+- Without session visibility, verified Stop closes the connection and production or remote result grids are
+  read-only. The connection test warns about missing visibility before saving a Production profile.
 - Without `performance_schema.variables_by_thread`, any SQL containing a non-ASCII character is refused. MariaDB does
   not provide this table, so non-ASCII SQL is always refused on MariaDB. The session must also use `utf8mb4` for the
   client, connection and results character sets.
-- A server or proxy that sends more than 16 KiB in the two connect-time checks has the session closed. Oversized rows
+- A server or proxy that sends more than 16 KiB in the connect-time checks has the session closed. Oversized rows
   are described under *Wire limit* above.
 
 ## Editing results in the grid
 
-A result is editable only when all of the following hold (`editTarget`, `ensureMySqlTable` and `applyEdits` in
+A production MySQL reporting profile never offers grid edits. On other profiles a result is editable
+only when all of the following hold (`editTarget`, `ensureMySqlTable` and `applyEdits` in
 `src/drivers.ts`):
 
 - it comes from a plain `SELECT` of named columns or `*` from one table, with at most `WHERE`, `ORDER BY`, `LIMIT`,
@@ -206,17 +282,23 @@ A result is editable only when all of the following hold (`editTarget`, `ensureM
 - it includes every primary key column, and no column appears twice;
 - **MySQL/MariaDB**: the table is a base table (not a view or temporary table) whose engine reports
   `TRANSACTIONS = YES` (InnoDB), has no triggers, and has a primary key in a character set that cannot show two keys
-  the same. The result has no `FLOAT` column, and has `TIMESTAMP` columns only when `time_zone` is a fixed offset. The
-  session's character sets are `utf8mb4`, the session and server are not read-only, and no `LOCK TABLES` is held.
-  Binary, `GEOMETRY` and `VECTOR` cells are read-only.
+  the same and with no empty `ENUM` or `SET` member. Any `FLOAT` or spatial column (including `POINT`) makes the
+  whole result read-only because the displayed values can lose precision or spatial reference information.
+  `TIMESTAMP` columns require a fixed time zone offset. The session's character sets are `utf8mb4`, the session
+  and server permit writes, and no `LOCK TABLES` is held. Binary and `VECTOR` cells are read-only.
+  Apply checks `foreign_key_checks` and `unique_checks` on the writing session. It also checks
+  `check_constraint_checks` on MariaDB and where the server exposes it. Disabled or unverifiable required
+  checks stop Apply. The extension leaves those settings unchanged.
 - **MySQL/MariaDB on a production or remote profile**: the table's InnoDB id and column signatures were captured by
   `pinResultTable` while the `SELECT` ran, the schema and table names are ASCII letters, digits and `_`, and the login
   has an explicit `TRIGGER` grant covering the table (`SHOW GRANTS`, no partial revokes).
 - **PostgreSQL**: the profile's session mode is *Verified*, or the `SELECT` ran inside an open read-committed
   transaction, so the table's catalog version can be checked on the same backend. The table is an ordinary table
-  without inheritance children, partitions or rewrite rules. The primary key has a type that can be matched exactly
-  from its text (no floating point). `extra_float_digits` and `DateStyle` cannot show two keys the same, the
-  transaction is read-write, and `client_encoding` is UTF8.
+  without inheritance children, partitions or rewrite rules, in a schema owned by the table owner, the database owner,
+  the current role or a superuser. The primary key has a type that can be matched exactly from its text (no floating
+  point or `"char"`, and no text type when the database encoding is `EUC_JP`, `EUC_JIS_2004` or `EUC_TW`).
+  `extra_float_digits` and `DateStyle` cannot show two keys the same, the transaction is read-write, and
+  `client_encoding` is UTF8.
 - Deleting rows also requires the result to contain every column of the table.
 
 Apply runs on the result's session. On an idle session it opens its own transaction and commits. Inside your open
@@ -230,8 +312,9 @@ afterwards. If the outcome cannot be confirmed, the grid is frozen and the next 
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `dbClient.rowLimit` | `1000` | Maximum rows kept per result; stops simple reads on the server only where described above. `0` disables the cap. Set Row Limit changes it. |
+| `dbClient.rowLimit` | `1000` | Maximum rows kept per result. `0` disables the row cap. Use SQL `LIMIT` to bound MySQL/MariaDB table reads. |
 | `dbClient.lockWaitTimeout` | `10` | Seconds a MySQL/MariaDB SQL session may wait for a metadata lock. `0` keeps the server's value. Applies to sessions opened afterwards. Machine-scoped. |
+| `dbClient.mysqlProductionTimeoutSeconds` | `30` | Seconds per production MySQL editor statement, from 1 to 3600. Applies to newly opened sessions. Machine-scoped. |
 | `dbClient.recordProductionSql` | `false` | Keep SQL text and server messages in Query History for Production profiles. Machine-scoped. |
 
 Per-profile settings: Use SSL (with optional CA file and TLS certificate hostname), Production, *Query cancellation*
@@ -243,17 +326,11 @@ session routing you have checked. Check them again after proxy changes.
 - **Tested server versions.** `npm run test:db` runs the driver suite on MySQL 8.4, MariaDB 11.8 and PostgreSQL 16.
   `npm run test:db:versions` runs the same suite on three more pairs: MySQL 8.0 with MariaDB 10.11, MySQL 5.7 with
   MariaDB 10.6, and MySQL 26.10 with MariaDB 11.4. Images are pinned by digest in `test/integration/compose.yml` and
-  `test/integration/versions.sh`. Other versions and managed services (RDS, Aurora, Cloud SQL, Azure) are not tested.
-- **Proxies are not tested for MySQL/MariaDB.** ProxySQL, RDS Proxy and MaxScale can multiplex client sessions over
-  shared backend connections, and the thread id a client sees is the proxy's. The session-identity checks above exist
-  for this case: they require the backend thread to carry this session's random `dbclient_session` attribute. A
-  one-off manual check through ProxySQL 3.0.13 in front of MySQL 8.4 found that ProxySQL does not pass connection
-  attributes to the backend. As a result, non-ASCII SQL was refused, results could not be proven for grid edits, and
-  Stop closed the connection instead of sending `KILL QUERY`. That check predates the on-session fallback described
-  under *Degraded servers*: production confirmations behind such a proxy now read the database on the SQL session
-  instead of being refused, which relies on the proxy keeping one client connection's default database consistent
-  across its statements. No test covers that combination, and RDS Proxy and MaxScale were not tried. For PostgreSQL, `npm run test:release` checks PgBouncer session
-  and transaction pooling.
+  `test/integration/versions.sh`. Local fixtures do not cover a provider's actual routing or failover configuration.
+- **Proxies.** The release suite runs a direct reporting session and a real multiplexed ProxySQL fixture with TLS.
+  It checks that a working proxy which cannot identify the original backend session is refused for production use.
+  Switching off Production to connect would lose those controls. Rehearse the actual route before use, especially
+  for RDS Proxy, Aurora, Cloud SQL, Azure and MaxScale. The PostgreSQL suite covers PgBouncer session and transaction pooling.
 - **mysql2 is pinned exactly** (3.26.0). The driver patches mysql2 private members to enforce the wire, field-metadata
   and warning checks. `test/mysql2-internals.test.cjs` fails if an upgrade moves them, and `limitMySqlPackets` refuses
   to connect if its hooks are missing.
@@ -261,6 +338,24 @@ session routing you have checked. Check them again after proxy changes.
   understand stored program bodies.
 - Stop without verified cancellation, or after a failed cancel, closes the connection, and the statement may still
   commit.
+
+### Managed MySQL staging check
+
+Run `npm run test:mysql-staging` only against an approved staging deployment. This opt-in check opens two
+verified TLS connections, checks the authenticated account, login roles and selected database, and verifies
+the original session before and after `SELECT 1`. It uses no application data. Repeat after a planned failover.
+It does not assess grants or certify future routing.
+
+Provide the following environment variables with the prefix `DBCLIENT_STAGING_MYSQL_`. Have a secret manager
+supply `PASSWORD` to the test process. Keep it out of command arguments, source files and logs.
+
+| Suffix | Value |
+| --- | --- |
+| `HOST`, `PORT`, `DATABASE` | Staging TCP endpoint and database. Port defaults to 3306. |
+| `USER`, `PASSWORD` | Dedicated staging reporting login. |
+| `ACCOUNT`, `ROLES` | Expected `CURRENT_USER()` and `CURRENT_ROLE()` values from the database owner. Use `NONE` for no active roles on MySQL 8+. Omit `ROLES` on MySQL 5.7. |
+| `TLS_NAME` | Expected certificate DNS name when different from the host or using an IP address. |
+| `CA`, `CA_SHA256` | Optional private CA file path and independently verified SHA-256 digest, supplied together. |
 
 ## Running the tests
 
@@ -271,8 +366,9 @@ npm run check            # TypeScript type check
 npm test                 # unit tests, no database
 npm run test:db          # driver suite on disposable MySQL 8.4, MariaDB 11.8 and PostgreSQL 16 containers (Docker)
 npm run test:db:versions # the same suite on each pinned older MySQL/MariaDB pair
+npm run test:mysql-proxy # TLS ProxySQL refusal and direct reporting checks on disposable local fixtures
 VSCODE_BIN=/path/to/code npm run test:vscode  # packaged VSIX in a real VS Code host (see test/vscode/README.md)
-npm run test:release     # release gate; set PGBOUNCER_BIN to include the PgBouncer acceptance test
+npm run test:release     # requires VSCODE_BIN and PgBouncer on PATH or PGBOUNCER_BIN
 ```
 
 `test/integration/run.sh` starts a uniquely named Compose project with generated TLS files and per-run credentials,

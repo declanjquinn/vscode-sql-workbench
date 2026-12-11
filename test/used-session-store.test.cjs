@@ -206,6 +206,23 @@ test('acknowledging one retired owner leaves a sibling owner warning', t => {
   assert.deepEqual(new UsedSessionStore(path, {}).previous, { profiles: [], tokens: [] });
 });
 
+test('a live loss leaves a sibling owner that retired after this reader started for the next reader', t => {
+  const path = workspace(t);
+  const reader = new UsedSessionStore(path, {});
+  const sibling = new UsedSessionStore(path, {});
+  reader.record('profiles', 'shared', true);
+  reader.record('tokens', 'shared-token', true);
+  sibling.record('profiles', 'shared', true);
+  sibling.record('tokens', 'shared-token', true);
+  sibling.close();
+
+  reader.record('profiles', 'shared', false);
+  reader.acknowledgeSession('profiles', 'shared');
+  reader.record('tokens', 'shared-token', false);
+  reader.acknowledgeToken('shared-token', 'file:///q.sql');
+  assert.deepEqual(new UsedSessionStore(path, {}).previous, { profiles: ['shared'], tokens: ['shared-token'] });
+});
+
 test('binding loss lookup sees markers published by a sibling reader', t => {
   const path = workspace(t);
   const owner = new UsedSessionStore(path, {});

@@ -82,9 +82,34 @@ const vscodeFixture = fixture(`
   };
 `);
 
+// Stands in for CodeMirror, the web components and the completion modules imported by the webview script.
+const browserFixture = fixture(`
+  const extension = () => ({});
+  export const acceptCompletion = extension, autocompletion = extension, highlightSpecialChars = extension, syntaxHighlighting = extension;
+  export const sqlCompletion = extension, columnCompletion = extension, tableCompletion = extension;
+  export const MySQL = { extension: {}, language: { data: { of: extension } } }, MariaSQL = MySQL, PostgreSQL = MySQL;
+  export const HighlightStyle = { define: extension }, EditorState = { create: extension }, Prec = { highest: extension };
+  export const Transaction = { addToHistory: { of: extension } }, keymap = { of: extension };
+  export const basicSetup = {}, functionPicks = {}, tags = new Proxy({}, { get: () => extension });
+  export class Compartment { of(value) { return value; } reconfigure() { return {}; } }
+  export class EditorView {
+    static updateListener = { of: extension };
+    static editable = { of: extension };
+    static cspNonce = { of: extension };
+    text = '';
+    get state() {
+      const main = { anchor: 0, head: 0, from: 0, to: 0 };
+      return { doc: { toString: () => this.text, length: this.text.length }, selection: { main, ranges: [main] } };
+    }
+    dispatch(spec) { if (spec.changes) this.text = spec.changes.insert; }
+    focus() {}
+  }
+`);
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === 'vscode') return { url: vscodeFixture, shortCircuit: true };
+    if (context.parentURL?.endsWith('/src/query-editor-webview.ts')) return { url: browserFixture, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });
@@ -319,4 +344,27 @@ test('queued compact edits, undo, run freshness, and stop remain versioned', asy
   assert.equal(state.runs.length, 1);
   await bridge.send({ type: 'stop' });
   assert.equal(state.stops, 1);
+});
+
+test('the webview acts only on messages relayed from its webview host', async () => {
+  const origin = 'vscode-webview://query-editor';
+  const posted = [];
+  let receive;
+  globalThis.document = {
+    body: { dataset: {} }, addEventListener() {},
+    getElementById: id => id === 'query-editor' ? { style: { setProperty() {}, removeProperty() {} } } : null,
+  };
+  globalThis.window = { origin, addEventListener: (_type, listener) => { receive = listener; } };
+  globalThis.acquireVsCodeApi = () => ({ postMessage: message => posted.push(message) });
+  await import('../src/query-editor-webview.ts');
+  receive({ origin, data: { type: 'state', text: 'SELECT 1;', version: 1, running: false } });
+  const other = 'https://other.example';
+  receive({ origin: other, data: { type: 'state', text: 'DELETE FROM accounts;', version: 99, running: false } });
+  receive({ origin: other, data: { type: 'action', action: 'execute' } });
+  assert.deepEqual(posted.filter(message => message.type !== 'ready'), []);
+
+  receive({ origin, data: { type: 'action', action: 'execute' } });
+  assert.deepEqual(posted.filter(message => message.type === 'run'), [
+    { type: 'run', version: 1, currentOnly: false, start: 0, end: 0, cursor: 0 },
+  ]);
 });

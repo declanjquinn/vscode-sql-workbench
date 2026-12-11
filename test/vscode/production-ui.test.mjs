@@ -16,7 +16,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { connect as tcpConnect, createServer } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
 import { DatabaseSync } from 'node:sqlite';
-import { postgresIsolationApproval } from '../../src/operation-target.ts';
+import { mysqlWriteApproval, postgresIsolationApproval } from '../../src/operation-target.ts';
+import { hasLocalStorage } from '../../src/private-file.ts';
 import { QueryBindingStore } from '../../src/query-binding-store.ts';
 import { ProfileStore } from '../../src/profile-store.ts';
 
@@ -30,6 +31,15 @@ const missing = required.filter(name => !env[name]);
 const postgresMissing = ['VSCODE_BIN', 'DBCLIENT_TEST_POSTGRES_PORT', 'DBCLIENT_TEST_POSTGRES_CA', 'DBCLIENT_TEST_ROOT_PASSWORD',
   'DBCLIENT_TEST_MARKER_USER', 'DBCLIENT_TEST_MARKER_PASSWORD'].filter(name => !env[name]);
 const testDatabase = 'shop';
+
+// Restart assertions depend on a profile with durable directory publication. /tmp is
+// commonly tmpfs on Linux. Keep the real extension storage checks enabled in this test.
+async function profileDirectory(prefix) {
+  const base = [tmpdir(), join(root, 'dist')].find(hasLocalStorage);
+  if (!base) throw new Error('Set TMPDIR to a persistent local ext4, XFS or Btrfs directory for packaged UI tests.');
+  await mkdir(base, { recursive: true });
+  return mkdtemp(join(base, prefix));
+}
 
 test('production confirmations, grid writes, and saved query targets across restart', { timeout: 180_000 }, async () => {
   assert.equal(missing.length, 0, `Missing test configuration: ${missing.join(', ')}`);
@@ -47,7 +57,7 @@ test('PostgreSQL production target, cancelled write, and restored saved query', 
 
 async function runUiRegression() {
   const artifactDir = await mkdtemp(join(tmpdir(), 'db-client-vscode-ui-artifacts-'));
-  const runDir = await mkdtemp(join(tmpdir(), 'db-client-vscode-ui-'));
+  const runDir = await profileDirectory('db-client-vscode-ui-');
   const observed = [];
   let child;
   let cdp;
@@ -67,6 +77,7 @@ async function runUiRegression() {
   const adminStage = { ...stage, user: 'root', password: env.DBCLIENT_TEST_ROOT_PASSWORD };
   prod.user = stage.user = uiUser;
   prod.password = stage.password = '';
+  prod.mysqlWriteApproval = mysqlWriteApproval(prod);
   const sqlBatch = join(runDir, 'batch.sql');
   const quotedTable = quoteIdent(table);
   const quotedSwitchSchema = quoteIdent(switchSchema);
@@ -105,6 +116,8 @@ async function runUiRegression() {
     record(observed, 'batch-cancel', cancelledBatch);
     assertTarget(cancelledBatch.text, prod, 'batch cancellation warning', switchSchema);
     assert.ok(cancelledBatch.text.includes(`Configured login ${prod.user}`), 'statement approval omitted the database login');
+    assert.ok(cancelledBatch.text.includes(`Effective account ${prod.user}@%`));
+    assert.match(cancelledBatch.text, /Roles at login NONE/);
     await clickDialogButton(cdp, 'Cancel');
     await cdp.waitForNoDialog();
     assert.equal(await rowValue(db, switchTable, prod.database), 'primary-before', 'cancelled batch changed primary data');
@@ -147,6 +160,14 @@ async function runUiRegression() {
     const retained = await cdp.waitForWebviewTarget(target => target.includes('Production') && target.includes(`Database ${prod.database}`));
     observed.push({ kind: 'retained-grid-target', text: retained });
     assertTarget(retained, prod, 'retained production result grid');
+    if (env.DBCLIENT_TEST_RECORD_PRODUCTION_SQL !== '1') {
+      const history = await cdp.waitForWebEval(`(() => {
+        const entries = [...document.querySelectorAll('#output-log li')].map(entry => entry.title);
+        return entries.some(title => title.includes('1 row(s) matched, 1 changed')) ? entries : null;
+      })()`);
+      assert.ok(history.every(title => title.startsWith('Production SQL hidden')));
+      assert.doesNotMatch(history.join('\n'), /secondary-confirmed|UPDATE .* SET/i);
+    }
 
     for (let row = 1; row <= 13; row++) await editGridCell(cdp, 'oversized-batch', row);
     await clickGridAction(cdp, 'Apply');
@@ -175,6 +196,7 @@ async function runUiRegression() {
     record(observed, 'grid-apply-confirm', confirmedApply);
     assertTarget(confirmedApply.text, prod, 'grid confirmation warning');
     assert.ok(confirmedApply.text.includes(`Configured login ${prod.user}`), 'grid approval omitted the database login');
+    assert.ok(confirmedApply.text.includes(`Effective account ${prod.user}@%`));
     assert.equal(await rowValue(db, table, prod.database), 'grid-before', 'grid wrote before confirmation');
     await clickDialogButton(cdp, 'Apply');
     await cdp.waitForNoDialog();
@@ -222,6 +244,7 @@ async function runUiRegression() {
     assertTarget(restored, prod, 'saved query after restarting VS Code');
     observed.push({ kind: 'restored-query-target', text: restored });
     await checkCopiedQuery(cdp, workspace, renamed.path);
+    await checkDisconnectedGrid(cdp, prod);
 
     await writeFile(join(artifactDir, 'observed-prompts.json'), JSON.stringify(observed, null, 2));
     console.log(`Observed prompt artifact: ${join(artifactDir, 'observed-prompts.json')}`);
@@ -229,7 +252,6 @@ async function runUiRegression() {
     await cdp.close();
     cdp = undefined;
     await reopened.cleanup();
-    await rm(runDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   } catch (error) {
     if (cdp) {
       const state = await cdp.mainEval('document.body.innerText.slice(-1500)').catch(() => undefined);
@@ -244,11 +266,13 @@ async function runUiRegression() {
   } finally {
     await cdp?.close().catch(() => {});
     if (child?.pid) stopProcessGroup(child.pid);
-    // Only uniquely named fixtures on the disposable servers are removed. The
-    // VS Code profile and logs stay in /tmp when a failure needs inspection.
-    if (markerVerified) await cleanupFixtures(db, staging, prod.database, switchSchema, switchTable, table, uiUser);
-    await db?.end().catch(() => {});
-    await staging?.end().catch(() => {});
+    try {
+      if (markerVerified) await cleanupFixtures(db, staging, prod.database, switchSchema, switchTable, table, uiUser);
+    } finally {
+      await db?.end().catch(() => {});
+      await staging?.end().catch(() => {});
+      await rm(runDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+    }
   }
 }
 
@@ -367,6 +391,22 @@ async function checkCopiedQuery(cdp, workspace, savedQuery) {
   await cdp.waitForMainEval(`[...document.querySelectorAll('.quick-input-widget input')].some(input =>
     input.offsetParent && input.placeholder === 'Choose a saved connection for this query')`);
   await cdp.press('Escape');
+}
+
+async function checkDisconnectedGrid(cdp, profile) {
+  await focusResultsPanel(cdp);
+  await cdp.waitForWebEval(`document.querySelector('#app tbody td') && !!document.querySelector('[aria-label="Export"]')`);
+  await openCommandPalette(cdp);
+  await replaceInput(cdp, '>SQL Workbench: Disconnect');
+  await cdp.waitForMainEval(`[...document.querySelectorAll('.quick-input-list .monaco-list-row')].some(x => x.offsetParent && x.innerText.includes('SQL Workbench: Disconnect'))`);
+  await cdp.press('Enter');
+  await chooseQuickPick(cdp, profile.name);
+  const prompt = await waitForDialog(cdp, `Disconnect "${profile.name}"?`);
+  assert.match(prompt.text, /production results are cleared/i);
+  await clickDialogButton(cdp, 'Disconnect');
+  await cdp.waitForNoDialog();
+  await cdp.waitForWebEval(`document.getElementById('result-target')?.hidden &&
+    !document.querySelector('#app tbody td, [aria-label="Export"]') && document.getElementById('refresh-result')?.disabled`);
 }
 
 async function checkPartialWrite(cdp, db, workspace, profile, fixtureSchema, observed) {
@@ -515,6 +555,17 @@ async function waitForDb(fn) {
   assert.fail('database state did not settle within 10 seconds');
 }
 
+// An integrated terminal or remote extension host can pass along flags that run Electron
+// as plain Node or redirect the CLI to the user's existing window.
+function isolatedVscodeEnv(dataDir) {
+  const { ELECTRON_RUN_AS_NODE, VSCODE_IPC_HOOK_CLI, VSCODE_ESM_ENTRYPOINT, ...isolated } = env;
+  // VS Code 1.149 also opens shared application storage under HOME regardless of --user-data-dir.
+  return {
+    ...isolated, HOME: dataDir, XDG_CONFIG_HOME: join(dataDir, '.config'),
+    XDG_CACHE_HOME: join(dataDir, '.cache'), XDG_DATA_HOME: join(dataDir, '.local', 'share'),
+  };
+}
+
 async function launchVscode(runDir, artifactDir, profiles, initialFile, extraEnv = {}) {
   const vscodeBin = env.VSCODE_BIN;
   const useVsix = env.DBCLIENT_TEST_USE_VSIX === '1';
@@ -547,13 +598,13 @@ async function launchVscode(runDir, artifactDir, profiles, initialFile, extraEnv
     '--no-sandbox', '--disable-gpu', '--disable-crashpad', '--disable-features=Crashpad', '--password-store=basic',
     '--user-data-dir=' + dataDir, '--extensions-dir=' + extensionsDir,
     '--remote-debugging-port=' + cdpPort, '--skip-welcome', '--skip-release-notes',
-    '--disable-workspace-trust', '--disable-telemetry', '--new-window',
+    '--disable-workspace-trust', '--disable-telemetry', '--disable-updates', '--new-window',
     ...(useVsix ? [] : ['--extensionDevelopmentPath=' + root]), workspace, '--goto', initialFile,
   ];
   const useXvfb = Boolean(spawnSync('sh', ['-c', 'command -v xvfb-run'], { encoding: 'utf8' }).stdout.trim());
   const command = useXvfb ? 'xvfb-run' : vscodeBin;
   const commandArgs = useXvfb ? ['-a', vscodeBin, ...args] : args;
-  const child = spawn(command, commandArgs, { detached: true, stdio: ['ignore', logFd, logFd], env: { ...env, ...extraEnv } });
+  const child = spawn(command, commandArgs, { detached: true, stdio: ['ignore', logFd, logFd], env: { ...isolatedVscodeEnv(dataDir), ...extraEnv } });
   closeSync(logFd);
   const cleanup = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
@@ -573,7 +624,7 @@ async function installVsix(vscodeBin, dataDir, extensionsDir) {
     '--install-extension', vsix, '--force',
   ];
   const result = spawnSync(vscodeBin, args, {
-    env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', timeout: 60_000,
+    env: { ...isolatedVscodeEnv(dataDir), ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', timeout: 60_000,
   });
   if (result.error || result.status !== 0) {
     const detail = String(result.stderr || result.stdout || result.error || '').trim().slice(-1000);
@@ -586,7 +637,7 @@ function seedGlobalState(dataDir, profiles) {
   const state = new DatabaseSync(statePath);
   state.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
   state.prepare('INSERT OR REPLACE INTO ItemTable(key, value) VALUES (?, ?)').run(
-    'local.vscode-sql-workbench', JSON.stringify({ connections: profiles }));
+    'declanjquinn.vscode-sql-workbench', JSON.stringify({ connections: profiles }));
   state.close();
 }
 
@@ -595,12 +646,12 @@ async function readWorkspaceQueryBinding(workspaceStorage, uri) {
   try { workspaceIds = await readdir(workspaceStorage); } catch { return undefined; }
   for (const workspaceId of workspaceIds) {
     const workspaceDir = join(workspaceStorage, workspaceId);
-    const storage = join(workspaceDir, 'local.vscode-sql-workbench');
+    const storage = join(workspaceDir, 'declanjquinn.vscode-sql-workbench');
     let active;
     try {
       const workspaceDb = new DatabaseSync(join(workspaceDir, 'state.vscdb'), { readOnly: true });
       try {
-        const item = workspaceDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('local.vscode-sql-workbench');
+        const item = workspaceDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('declanjquinn.vscode-sql-workbench');
         active = item && JSON.parse(String(item.value)).active;
       } finally {
         workspaceDb.close();
@@ -922,7 +973,7 @@ class Cdp {
 
 async function runPostgresUiRegression() {
   const artifactDir = await mkdtemp(join(tmpdir(), 'db-client-vscode-pg-ui-artifacts-'));
-  const runDir = await mkdtemp(join(tmpdir(), 'db-client-vscode-pg-ui-'));
+  const runDir = await profileDirectory('db-client-vscode-pg-ui-');
   const table = `ui_table_${randomBytes(12).toString('hex')}`;
   const uiUser = `ui_role_${randomBytes(12).toString('hex')}`;
   const profile = postgresUiConnection('PostgreSQL UI', uiUser, randomBytes(24).toString('hex'));
@@ -959,7 +1010,7 @@ async function runPostgresUiRegression() {
     cdp = await Cdp.connect(await waitForJsonTarget(launched.port));
     await cdp.waitForMainEval(`Boolean(document.querySelector('.monaco-editor'))`);
     await addPostgresConnection(cdp, profile);
-    const profiles = new ProfileStore(join(runDir, 'user-data', 'User', 'globalStorage', 'local.vscode-sql-workbench'));
+    const profiles = new ProfileStore(join(runDir, 'user-data', 'User', 'globalStorage', 'declanjquinn.vscode-sql-workbench'));
     const savedProfile = await cdp.wait(() => profiles.list([]).find(cfg => cfg.name === profile.name),
       15_000, 'PostgreSQL profile persisted after entering its credentials');
     assert.equal(savedProfile.postgresSessionAffinity, postgresIsolationApproval(savedProfile),

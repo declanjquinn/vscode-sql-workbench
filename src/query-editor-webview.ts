@@ -528,6 +528,8 @@ if (editorHost) {
   updateButtons();
 
   window.addEventListener('message', event => {
+    // VS Code relays host messages from the webview shell frame, which shares this frame's origin; other frames do not.
+    if (event.origin !== window.origin) return;
     const message = event.data as Partial<HostMessage> | undefined;
     if (!message || typeof message.type !== 'string') return;
     if (message.type === 'state' && typeof message.text === 'string' && typeof message.version === 'number') {

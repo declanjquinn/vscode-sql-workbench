@@ -93,6 +93,9 @@ function nameAt(context: CompletionContext, dialect: SQLDialect): NameAt | null 
   const { state, pos } = context;
   const node = syntaxTree(state).resolveInner(pos, -1);
   if (/^(String|LineComment|BlockComment)$/.test(node.name)) return null;
+  // lang-sql reads MySQL strings without backslash escapes, which the server applies unless NO_BACKSLASH_ESCAPES is set,
+  // so after a backslash the editor's string and comment boundaries may not be the server's.
+  if (dialect !== PostgreSQL && state.sliceDoc(0, pos).includes('\\')) return null;
   let from: number;
   let quote: string | undefined;
   let closed = false;

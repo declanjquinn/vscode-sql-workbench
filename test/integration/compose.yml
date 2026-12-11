@@ -2,6 +2,20 @@
 # anonymous volumes, TLS files, and host ports are all unique per run.
 # versions.sh overrides the MySQL and MariaDB images with other digest-pinned server versions.
 services:
+  proxysql:
+    profiles: ["proxy"]
+    image: proxysql/proxysql@sha256:47b19a57ab09a6d7b22645d43f4394d9d69aa707bb0b3d9c7116323044a80c8f
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports: ["127.0.0.1::6033"]
+    volumes:
+      - ./proxysql.cnf:/etc/proxysql.cnf:ro
+      - ${DBCLIENT_TEST_TLS_DIR:?}/ca.crt:/var/lib/proxysql/proxysql-ca.pem:ro
+      - ${DBCLIENT_TEST_TLS_DIR:?}/server.crt:/var/lib/proxysql/proxysql-cert.pem:ro
+      - ${DBCLIENT_TEST_TLS_DIR:?}/server.key:/var/lib/proxysql/proxysql-key.pem:ro
+    command: ["proxysql", "-f", "-c", "/etc/proxysql.cnf"]
+
   mysql:
     image: ${DBCLIENT_TEST_MYSQL_IMAGE:-mysql:8@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00}
     user: root
@@ -25,13 +39,22 @@ services:
           --ssl-cert=/run/dbclient-tls/server.crt --ssl-key=/run/dbclient-tls/server.key --max-allowed-packet=64M
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -pdbclient-local-only-root --silent"]
+      start_period: 120s
       interval: 2s
       timeout: 5s
       retries: 30
 
   mariadb:
     image: ${DBCLIENT_TEST_MARIADB_IMAGE:-mariadb:11@sha256:73c35e8483b56390cc98f8d6d9840244bd03c929aea7109490641b9389a18088}
-    command: ["--performance-schema=ON"]
+    user: root
+    command:
+      - bash
+      - -ec
+      - |
+        install -d -m 0700 -o mysql -g mysql /run/dbclient-tls
+        install -m 0600 -o mysql -g mysql /tls/{ca.crt,server.crt,server.key} /run/dbclient-tls/
+        exec docker-entrypoint.sh mariadbd --performance-schema=ON --ssl-ca=/run/dbclient-tls/ca.crt \
+          --ssl-cert=/run/dbclient-tls/server.crt --ssl-key=/run/dbclient-tls/server.key
     environment:
       MARIADB_ROOT_PASSWORD: dbclient-local-only-root
       MARIADB_DATABASE: shop
@@ -40,8 +63,10 @@ services:
       - mariadb_data:/var/lib/mysql
       - ../seed.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro
       - ./mysql-init.sql:/docker-entrypoint-initdb.d/20-fixture.sql:ro
+      - ${DBCLIENT_TEST_TLS_DIR:?DBCLIENT_TEST_TLS_DIR must point to generated TLS files}:/tls:ro
     healthcheck:
       test: ["CMD-SHELL", "healthcheck.sh --connect --innodb_initialized"]
+      start_period: 120s
       interval: 2s
       timeout: 5s
       retries: 30

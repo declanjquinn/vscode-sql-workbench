@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { containsCredentialSql, historyBytes, historyCount, historyText } from './query-history.ts';
-import { displaySql } from './operation-target.ts';
+import { commandMessage, displaySql } from './operation-target.ts';
 
 /** One result tab as the webview sees it. Cells are display text; null is SQL NULL. */
 export interface GridSet {
@@ -25,6 +25,7 @@ interface OutputEntry { n: number; time: string; sql: string; message: string; d
 export type HistoryNotices = {
   implicitCommit?: boolean; partialEffectsPossible?: 'routine' | 'dml'; outcomeUnknown?: boolean;
   rolledBack?: boolean; warningCount?: number; gridState?: 'committed' | 'pending';
+  affected?: number; changed?: number;
   rollbackNotice?: string; partialEffectsNotSaved?: true;
   notRunGuidance?: string;
   encoding?: 'not-sent' | 'result-discarded';
@@ -36,6 +37,7 @@ export const partialEffectsHistory = (kind: NonNullable<HistoryNotices['partialE
 export const partialEffectsStorageFailure = 'SQL Workbench could not save the partial-effects review for other windows. Review it in this window before retrying.';
 const unknownOutcomeHistory = 'The outcome is unknown. Check what committed before retrying.';
 const visibleHistory = (text: string) => historyText(displaySql(historyText(text)));
+const validCount = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 
 /** The Query Results and Query History share one webview in the bottom panel. */
 export class ResultsView implements vscode.WebviewViewProvider {
@@ -50,6 +52,7 @@ export class ResultsView implements vscode.WebviewViewProvider {
   private outputBytes = 0;
   private outputSequence = 0;
   onMessage: (m: any) => void = () => {};
+  beforeRestore = () => {};
   constructor(media: vscode.Uri) { this.media = media; }
 
   resolveWebviewView(view: vscode.WebviewView) {
@@ -99,6 +102,7 @@ export class ResultsView implements vscode.WebviewViewProvider {
     w.onDidReceiveMessage(m => {
       if (this.view !== view) return;
       if (m?.type === 'ready') {
+        this.beforeRestore();
         w.postMessage({ type: 'busy', busy: this.busy, request: this.busyAck?.request });
         if (this.sets) w.postMessage({ type: 'sets', sets: this.sets });
         w.postMessage({ type: 'output', entries: this.output.map(item => item.entry) });
@@ -122,7 +126,15 @@ export class ResultsView implements vscode.WebviewViewProvider {
         ack.resolve(undefined);
       }
     });
-    view.onDidChangeVisibility(() => this.hideIfNoQuery());
+    view.onDidChangeVisibility(() => {
+      if (this.view !== view) return;
+      if (view.visible) {
+        this.beforeRestore();
+        // Reconcile a retained panel even if it missed a removal while hidden.
+        this.syncRetainedTabs();
+      }
+      return this.hideIfNoQuery();
+    });
     return this.hideIfNoQuery();
   }
 
@@ -149,8 +161,16 @@ export class ResultsView implements vscode.WebviewViewProvider {
   async show(sets: GridSet[]) {
     this.sets = sets;
     const reveal = this.queryEditorVisible ? this.reveal() : undefined;
-    this.view?.webview.postMessage({ type: 'sets', sets });
+    this.view?.webview.postMessage({ type: 'sets', sets: this.sets });
     await reveal;
+  }
+  /** Drop retired tabs from the restore snapshot without resetting other tabs' drafts. */
+  remove(ids: Set<number>) {
+    this.sets = this.sets?.filter(set => !ids.has(set.id));
+    this.syncRetainedTabs();
+  }
+  private syncRetainedTabs() {
+    if (this.sets) this.view?.webview.postMessage({ type: 'retain', ids: this.sets.map(set => set.id) });
   }
   /** Replace one tab, e.g. after its edits were applied. */
   replace(index: number, set: GridSet) {
@@ -218,12 +238,16 @@ export class ResultsView implements vscode.WebviewViewProvider {
       if (resultDiscarded) message = 'The statement completed. Its result was discarded because the client encoding changed. Check its effects before retrying.';
       else if (notices?.encoding === 'not-sent') message = 'No statement was sent. Restore the SQL session to UTF-8 before retrying.';
       else if (notices?.notRunGuidance) message = notices.notRunGuidance;
+      // Use only protocol counts. Never reuse the command tag, warning text or server message.
+      else if (ok && production && validCount(notices?.affected) && (notices.changed === undefined || validCount(notices.changed))) {
+        message = `Succeeded. ${commandMessage({ affected: notices.affected, changed: notices.changed })}. Details hidden.`;
+      }
       else message = ok ? 'Succeeded. Details hidden.' : 'Failed. Details hidden.';
       if (notices?.rolledBack) message += ' The server rolled back the transaction.';
       if (notices?.rollbackNotice) message += ' ' + notices.rollbackNotice;
       if (notices?.gridState === 'pending') message += ' Grid changes are pending in the open transaction.';
       if (notices?.gridState === 'committed') message += ' Grid changes committed.';
-      if (notices?.warningCount) message += ` Server warnings: ${notices.warningCount}.`;
+      if (validCount(notices?.warningCount) && notices.warningCount) message += ` Server warnings: ${notices.warningCount}.`;
       if (notices?.implicitCommit) message += ' ' + implicitCommitHistory;
       if (notices?.partialEffectsPossible) message += ' ' + partialEffectsHistory(notices.partialEffectsPossible);
       if (notices?.partialEffectsNotSaved) message += ' ' + partialEffectsStorageFailure;

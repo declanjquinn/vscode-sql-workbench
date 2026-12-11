@@ -1,9 +1,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
 const { registerHooks } = require('node:module');
+const { join } = require('node:path');
 const { test } = require('node:test');
 const { setImmediate: settle } = require('node:timers/promises');
+const { runInNewContext } = require('node:vm');
 
 const vscode = 'data:text/javascript,' + encodeURIComponent(`
   export class EventEmitter {
@@ -216,6 +219,27 @@ test('each Schemas webview waits for its first ready message when shown again or
     assert.equal(view.calls.length, 3);
     assert.equal(view.row('app').expanded, false);
   } finally { view.tree.dispose(); }
+});
+
+test('the Schemas webview renders rows only from its webview host', () => {
+  const origin = 'vscode-webview://schemas';
+  const element = () => ({
+    children: [], dataset: {}, style: { setProperty() {} }, classList: { toggle() {}, add() {}, remove() {} },
+    append(...nodes) { this.children.push(...nodes); }, replaceChildren(...nodes) { this.children = nodes; },
+    setAttribute(name, value) { this[name] = value; }, addEventListener() {}, contains: () => false,
+  });
+  const tree = element();
+  let receive;
+  runInNewContext(readFileSync(join(__dirname, '../media/schemas.js'), 'utf8'), {
+    acquireVsCodeApi: () => ({ postMessage() {} }),
+    document: { getElementById: id => id === 'tree' ? tree : element(), createElement: element, createDocumentFragment: element, addEventListener() {} },
+    window: { origin, addEventListener: (_type, listener) => { receive = listener; } },
+  });
+  const rows = label => ({ type: 'rows', hasConnections: true, rows: [{ id: 24, label, kind: 'table', depth: 0, index: 0, siblings: 1 }] });
+  const shown = () => tree.children[0].children.map(row => row['aria-label']);
+  receive({ data: rows('prod.users'), origin });
+  receive({ data: rows('dev-sandbox.users'), origin: 'https://other.example' });
+  assert.deepEqual(shown(), ['prod.users']);
 });
 
 test('saved restores are serial and bounded without losing reachability in a large tree', async () => {

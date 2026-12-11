@@ -38,6 +38,9 @@ openssl x509 -req -in "$tls_dir/server.csr" -CA "$tls_dir/ca.crt" -CAkey "$tls_d
 chmod 600 "$tls_dir/server.key"
 
 export DBCLIENT_TEST_TLS_DIR="$tls_dir"
+if [[ ${DBCLIENT_TEST_PROXY:-0} == 1 ]]; then
+  export COMPOSE_PROFILES=proxy
+fi
 docker compose --project-name "$project" --file "$compose_file" up -d --wait
 
 # The marker credential is created only in this newly-created Compose project.
@@ -59,6 +62,10 @@ docker compose --project-name "$project" --file "$compose_file" exec -T \
 mysql_port=$(docker compose --project-name "$project" --file "$compose_file" port mysql 3306 | awk -F: '{print $NF}')
 mariadb_port=$(docker compose --project-name "$project" --file "$compose_file" port mariadb 3306 | awk -F: '{print $NF}')
 postgres_port=$(docker compose --project-name "$project" --file "$compose_file" port postgres 5432 | awk -F: '{print $NF}')
+if [[ ${DBCLIENT_TEST_PROXY:-0} == 1 ]]; then
+  DBCLIENT_TEST_PROXYSQL_PORT=$(docker compose --project-name "$project" --file "$compose_file" port proxysql 6033 | awk -F: '{print $NF}')
+  export DBCLIENT_TEST_PROXYSQL_PORT
+fi
 env_file="$tls_dir/test.env"
 {
   echo "DBCLIENT_TEST_COMPOSE_PROJECT=$project"
@@ -67,6 +74,7 @@ env_file="$tls_dir/test.env"
   echo "DBCLIENT_TEST_MYSQL_PORT=$mysql_port"
   echo "DBCLIENT_TEST_MYSQL_CA=$tls_dir/ca.crt"
   echo "DBCLIENT_TEST_MARIADB_PORT=$mariadb_port"
+  echo "DBCLIENT_TEST_MARIADB_CA=$tls_dir/ca.crt"
   echo "DBCLIENT_TEST_POSTGRES_PORT=$postgres_port"
   echo "DBCLIENT_TEST_POSTGRES_CA=$tls_dir/ca.crt"
   echo "DBCLIENT_TEST_WRONG_POSTGRES_CA=$tls_dir/wrong-ca.crt"

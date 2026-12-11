@@ -20,7 +20,7 @@ if [ -n "$env_file" ]; then
     exit 2
   fi
   # The generated fixture settings are data. Only import fields used by the tests.
-  fields=(MYSQL_PORT MARIADB_PORT POSTGRES_PORT MYSQL_CA POSTGRES_CA WRONG_POSTGRES_CA
+  fields=(MYSQL_PORT MARIADB_PORT POSTGRES_PORT MYSQL_CA MARIADB_CA POSTGRES_CA WRONG_POSTGRES_CA
           ROOT_PASSWORD WRITER_PASSWORD READONLY_PASSWORD MARKER_USER MARKER_PASSWORD)
   for field in "${fields[@]}"; do unset "DBCLIENT_TEST_$field"; done
   while IFS= read -r line || [ -n "$line" ]; do

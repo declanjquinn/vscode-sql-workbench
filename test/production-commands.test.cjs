@@ -7,10 +7,10 @@ const { before, after, test } = require('node:test');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { trustStorage } = require('./trusted-storage.cjs');
-const { ConnectionActionError } = require('../src/connection-error.ts');
+const { ConnectionActionError, MySqlSessionMismatchError, MySqlSessionUnavailableError } = require('../src/connection-error.ts');
 const { PartialWriteStore } = require('../src/partial-write-store.ts');
 const { QueryBindingStore } = require('../src/query-binding-store.ts');
-const { postgresIsolationApproval, mysqlCloseOnStopChoice } = require('../src/operation-target.ts');
+const { postgresIsolationApproval, mysqlCloseOnStopChoice, mysqlWriteApproval } = require('../src/operation-target.ts');
 const { join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -222,6 +222,7 @@ const navigatorFixture = fixture(`
     onChange(listener) { state.targetChanged = listener; return { dispose() {} }; }
     list() { return state.profiles ?? [cfg]; }
     disconnectableProfiles() { return this.list(); }
+    isDisconnected(id) { return state.disconnects.includes(id); }
     currentProfile(profile) {
       const current = this.list().find(c => c.id === profile.id);
       if (!current) throw new Error('The saved connection changed.');
@@ -232,6 +233,9 @@ const navigatorFixture = fixture(`
       if (!sessions.has(key)) {
         const driver = new Driver();
         driver.engine = engine;
+        if (engine === 'mysql' && this.list().some(p => p.engine === engine && p.production)) {
+          driver.mysqlAccount = { role: 'fixture@localhost', loginRoles: 'NONE' };
+        }
         sessions.set(key, driver);
       }
       return sessions.get(key);
@@ -312,6 +316,7 @@ const resultsFixture = fixture(`
   export class ResultsView {
     constructor() { this.sets = undefined; this.output = []; this.busy = false; this.replaceCalls = 0; this.freezeCalls = 0; this.onMessage = () => {}; state.results = this; }
     async show(sets) { this.sets = sets; }
+    remove(ids) { this.sets = this.sets?.filter(set => !ids.has(set.id)); }
     replace(index, set) { this.replaceCalls++; if (this.sets) this.sets[index] = set; }
     freeze(index, set) { this.freezeCalls++; if (this.sets) this.sets[index] = set; }
     updateTarget(set, targetLabel) { set.targetLabel = targetLabel; }
@@ -360,13 +365,16 @@ const schemasViewFixture = fixture(`
 `);
 
 const driversFixture = fixture(`
-  export { currentCatalogSnapshot, PostgresEncodingError, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from '${pathToFileURL(resolve(__dirname, '../src/drivers.ts')).href}';
+  export { currentCatalogSnapshot, PostgresEncodingError, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError,
+    recordRoutineRollback } from '${pathToFileURL(resolve(__dirname, '../src/drivers.ts')).href}';
+  import * as drivers from '${pathToFileURL(resolve(__dirname, '../src/drivers.ts')).href}';
   const state = globalThis.__productionCommandsTest;
   export class CommitOutcomeUnknownError extends Error {}
   export class UserTransactionRolledBackError extends Error {}
   const userTransactionRollback = 'The server rolled back the entire transaction.';
-  export const transactionRollbackNotice = () => state.rollbackAcknowledgement;
-  export const acknowledgeRollback = () => { state.rollbackAcknowledgement = undefined; };
+  // The real per-session notice holds what recordRoutineRollback records.
+  export const transactionRollbackNotice = driver => state.rollbackAcknowledgement ?? drivers.transactionRollbackNotice(driver);
+  export const acknowledgeRollback = driver => { state.rollbackAcknowledgement = undefined; drivers.acknowledgeRollback(driver); };
   export const recordStatementRollback = (driver, error) => {
     if (driver.engine === 'postgres') return;
     if (error.code === 'ER_LOCK_DEADLOCK') return state.rollbackAcknowledgement = userTransactionRollback;
@@ -621,6 +629,7 @@ test('production Apply reviews every direct edit and refuses a thirteenth edit',
     approve = true;
     await apply(changes);
     assert.equal(state.backendWrites, 12);
+    assert.deepEqual(state.results.output.at(-1).notices, { gridState: 'pending', affected: 12 });
   } finally { window.showWarningMessage = original; }
 });
 
@@ -655,6 +664,12 @@ test('Execute from the command palette cannot run an inactive split editor', asy
   window.visibleTextEditors = [background, active];
   await state.commands.get('dbClient.execute')();
   assert.deepEqual(state.queryCalls, []);
+});
+
+test('Ctrl/Cmd+Enter yields to inline chat Keep and merge editor Complete Merge', () => {
+  const { contributes } = JSON.parse(fs.readFileSync(join(__dirname, '../package.json'), 'utf8'));
+  const { when } = contributes.keybindings.find(binding => binding.command === 'dbClient.executeCurrent');
+  assert.deepEqual(when.split(' && '), ['editorTextFocus', 'editorLangId == sql', '!inlineChatVisible', '!isMergeEditor']);
 });
 
 test('result grid busy lock covers deferred, failed, and refused executions', async () => {
@@ -870,10 +885,49 @@ test('a change to the PostgreSQL effective role invalidates production statement
 const profile = (overrides = {}) => ({
   id: 'mock', name: 'Fixture', engine: 'postgres', host: '127.0.0.1', port: 5432, user: 'fixture', ...overrides,
 });
+const writeProfile = overrides => {
+  const cfg = profile(overrides);
+  if (cfg.engine === 'mysql' && cfg.production) cfg.mysqlWriteApproval = mysqlWriteApproval(cfg);
+  return cfg;
+};
 const verifiedPostgresProfile = overrides => {
   const cfg = profile(overrides);
   return { ...cfg, postgresSessionAffinity: postgresIsolationApproval(cfg) };
 };
+
+test('legacy production MySQL permits reporting, refuses writes in batches, and creates no edit target', async () => {
+  const cfg = profile({ engine: 'mysql', production: true, database: 'public' });
+  await activateFresh({ profiles: [cfg] });
+  const { window } = state.vscode;
+  window.activeTextEditor = editor('SELECT * FROM t');
+  await state.commands.get('dbClient.execute')();
+  const grid = state.results.sets[0];
+  assert.match(grid.readOnly, /production MySQL profile is read-only/);
+  await state.results.onMessage({ type: 'apply', id: grid.id, changes: { updates: {}, inserts: [{ 1: 'Ada' }], deletes: [] } });
+  assert.equal(state.backendWrites, 0);
+  window.activeTextEditor = editor('SELECT 1; UPDATE t SET n = 1; SELECT 2');
+  await state.commands.get('dbClient.execute')();
+  assert.deepEqual(state.queryCalls, ['SELECT * FROM t', 'SELECT 1']);
+  assert.match(state.results.output.at(-1).notices.notRunGuidance, /read-only/);
+});
+
+test('production MySQL deadline uses Stop only for the dispatched statement', async () => {
+  const cfg = profile({ engine: 'mysql', production: true });
+  await activateFresh({ profiles: [cfg] });
+  const driver = await state.connections.driver(cfg);
+  driver.mysqlQueryTimeoutMs = 20;
+  const { window } = state.vscode;
+  window.activeTextEditor = editor('SELECT 1; SELECT 2');
+  let release;
+  state.queryResponse = () => new Promise(resolve => { release = resolve; });
+  driver.cancel = async () => {
+    state.cancelCalls++;
+    release({ fields: [], raw: [], rows: [] });
+  };
+  await state.commands.get('dbClient.execute')();
+  assert.equal(state.cancelCalls, 1);
+  assert.deepEqual(state.queryCalls, ['SELECT 1']);
+});
 
 test('Run Statement dispatches an entire PostgreSQL rule with the cursor on its last action', async () => {
   await activateFresh();
@@ -1106,6 +1160,86 @@ test('a grid error for a credential column hides its value on a development conn
   assert.doesNotMatch(state.errors.at(-1), /DEMO-ONLY/);
 });
 
+test('a MySQL grid is read only when its ENUM or SET key has an empty member that prints like another key', async () => {
+  const { editTarget } = await import('../src/drivers.ts');
+  const target = columnType => editTarget({
+    engine: 'mysql', ph: () => '?', quoteId: name => '`' + name + '`',
+    source: async () => ({ schema: 'fixture', table: 'items', columns: ['k'] }),
+    async query(sql) {
+      if (sql.startsWith('SELECT k.column_name')) return { rows: [['k']] };
+      if (sql.startsWith('SHOW CREATE TABLE')) return { fields: ['Table', 'Create Table'], rows: [['items', 'CREATE TABLE items (k INT PRIMARY KEY)']] };
+      if (sql.startsWith('SELECT t.ENGINE')) return { rows: [['InnoDB', 'YES']] };
+      if (sql.startsWith('SELECT COLUMN_NAME')) return { rows: [['k', 'utf8mb4', columnType]] };
+      return { rows: [] };
+    },
+  }, [{ columnType: 254 }]);
+  for (const columnType of ["enum('','a')", "set('a','')"]) {
+    assert.match(await target(columnType), /ENUM or SET value that shows the same as another key/, columnType);
+  }
+  for (const columnType of ["enum('a','b')", "set('a','b,c')", "enum('''','a')"]) {
+    assert.equal(typeof await target(columnType), 'object', columnType);
+  }
+});
+
+const postgresGridFixture = ({ dataTypeID = 23, serverEncoding = 'UTF8', schemaTrusted = true } = {}) => {
+  const source = { schema: 'fixture', table: 'items', columns: ['id', 'label'], tableOid: 1, columnIds: [1, 2] };
+  const settings = {
+    transaction_isolation: 'read committed', transaction_read_only: 'off', client_encoding: 'UTF8',
+    extra_float_digits: '3', server_version_num: '160000', DateStyle: 'ISO, MDY', server_encoding: serverEncoding,
+  };
+  const fields = [{ tableID: 1, columnID: 1, name: 'id', dataTypeID }, { tableID: 1, columnID: 2, name: 'label', dataTypeID: 25 }];
+  const queries = [];
+  const driver = {
+    engine: 'postgres', ph: index => '$' + index, quoteId: name => '"' + name + '"',
+    source: async () => source, transactionStatus: async () => 'idle', abort() {},
+    async query(sql) {
+      queries.push(sql);
+      if (sql.startsWith('SHOW ')) return { rows: [[settings[sql.split(' ')[1]]]] };
+      if (sql.includes('pg_catalog.pg_settings')) return { rows: [['lock_timeout', '100'], ['statement_timeout', '100']] };
+      if (sql.includes('pg_catalog.pg_has_role')) return { rows: schemaTrusted ? [['1']] : [] };
+      if (sql.includes('pg_catalog.to_regclass') || sql.includes('SELECT xmin')) return { rows: [['1']] };
+      if (sql.includes('LIMIT 0')) return { raw: fields, rows: [] };
+      if (sql.includes('pg_get_indexdef')) return { rows: [['id']] };
+      if (sql.includes('SELECT a.attname')) return { rows: [['id'], ['label']] };
+      return { rows: [], affected: 1 };
+    },
+  };
+  const insert = { sql: 'INSERT INTO "fixture"."items" ("id") VALUES ($1)', params: ['2'] };
+  return { driver, queries, raw: fields, target: { ...source, pk: ['id'], canDelete: true }, insert };
+};
+
+test('a PostgreSQL text key is read only in a database encoding that shows two stored keys as the same text', async () => {
+  const { editTarget, applyEdits } = await import('../src/drivers.ts');
+  for (const serverEncoding of ['EUC_JP', 'EUC_JIS_2004', 'EUC_TW']) {
+    const fixture = postgresGridFixture({ dataTypeID: 25, serverEncoding });
+    assert.match(await editTarget(fixture.driver, fixture.raw), /encoding can show two different text keys the same/, serverEncoding);
+    await assert.rejects(applyEdits(fixture.driver, [fixture.insert], undefined, fixture.target), /encoding can show two different text keys/);
+    assert.ok(!fixture.queries.includes(fixture.insert.sql));
+  }
+  for (const [dataTypeID, serverEncoding] of [[23, 'EUC_JP'], [25, 'UTF8'], [25, 'LATIN1']]) {
+    const fixture = postgresGridFixture({ dataTypeID, serverEncoding });
+    assert.deepEqual(await editTarget(fixture.driver, fixture.raw), fixture.target, `${dataTypeID} ${serverEncoding}`);
+  }
+});
+
+test('a PostgreSQL "char" key is read only because older servers send its high-bit bytes as invalid UTF-8', async () => {
+  const { editTarget } = await import('../src/drivers.ts');
+  const fixture = postgresGridFixture({ dataTypeID: 18 });
+  assert.match(await editTarget(fixture.driver, fixture.raw), /primary key type cannot be matched reliably/);
+});
+
+test('PostgreSQL grid edits refuse a table whose schema another role could rename during Apply', async () => {
+  const { editTarget, applyEdits } = await import('../src/drivers.ts');
+  const untrusted = postgresGridFixture({ schemaTrusted: false });
+  assert.match(await editTarget(untrusted.driver, untrusted.raw), /another role owns this table’s schema/);
+  await assert.rejects(applyEdits(untrusted.driver, [untrusted.insert], undefined, untrusted.target), /another role owns this table’s schema/);
+  // The refusal comes before any statement that resolves the table name again.
+  assert.ok(!untrusted.queries.some(sql => sql.includes('LIMIT 0') || sql === untrusted.insert.sql));
+  const trusted = postgresGridFixture();
+  assert.deepEqual(await editTarget(trusted.driver, trusted.raw), trusted.target);
+  assert.equal(await applyEdits(trusted.driver, [trusted.insert], undefined, trusted.target), 'committed');
+});
+
 test('a retained grid refuses Apply after its unverified PostgreSQL route is promoted', async () => {
   const cfg = profile({ production: false });
   await activateFresh({ profiles: [cfg] });
@@ -1118,7 +1252,7 @@ test('a retained grid refuses Apply after its unverified PostgreSQL route is pro
   await state.results.onMessage({ type: 'apply', id: grid.id,
     changes: { updates: { 0: { 1: 'Grace' } }, inserts: [], deletes: [] } });
   assert.equal(state.applyCalls, 0);
-  assert.match(state.errors.at(-1), /requires a verified endpoint session/i);
+  assert.match(state.errors.at(-1), /Production setting changed/i);
 });
 
 test('grid Apply and default schema review disclose the shared transaction across editors', async () => {
@@ -1183,7 +1317,7 @@ test('shared unbound transaction confirmations disclose the editor that opened t
 });
 
 test('shared MySQL COMMIT confirmations disclose the shared-session consequence', async () => {
-  await activateFresh({ profiles: [profile({ engine: 'mysql', production: true, port: 3306 })] });
+  await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production: true, port: 3306 })] });
   const { window } = state.vscode;
   window.activeTextEditor = editor('BEGIN', 'untitled:mysql-owner.sql');
   await state.commands.get('dbClient.execute')();
@@ -1195,7 +1329,7 @@ test('shared MySQL COMMIT confirmations disclose the shared-session consequence'
     window.activeTextEditor = editor('COMMIT', 'untitled:mysql-other.sql');
     await state.commands.get('dbClient.execute')();
   } finally { window.showWarningMessage = warning; }
-  assert.match(prompt, /Effective account unverified/);
+  assert.match(prompt, /Effective account fixture@localhost · Roles at login NONE/);
   assert.match(prompt, /Shared SQL session.*last explicit BEGIN issued from untitled:mysql-owner\.sql/);
 });
 
@@ -2313,6 +2447,20 @@ test('Run Statement refuses a fragment that may lie inside a misjudged stored pr
   assert.deepEqual(state.queryCalls, []);
 });
 
+test('Run Statement and Run All check a long script for compound blocks in linear time', async () => {
+  await activateFresh({ profiles: [profile({ engine: 'mysql' })] });
+  // Re-lexing every earlier statement for each statement took seconds here, four times as long per doubling.
+  const sql = 'x;'.repeat(10_000) + '\nCREATE PROCEDURE p() BEGIN SELECT 1; END;\nSELECT 2;';
+  state.vscode.window.activeTextEditor = editor(sql);
+  for (const command of ['dbClient.executeCurrent', 'dbClient.execute']) {
+    const started = performance.now();
+    await state.commands.get(command)();
+    assert.ok(performance.now() - started < 1000, command);
+  }
+  assert.deepEqual(state.queryCalls, ['x']);
+  assert.match(state.errors.at(-1), /Run All cannot tell where a stored program/);
+});
+
 test('a native save of an untitled bound tab reports its lost session before the saved file runs', async () => {
   const { connectionTarget } = await import('../src/operation-target.ts');
   const cfg = profile();
@@ -2438,9 +2586,9 @@ test('custom Run accepts only acknowledged document versions and maps split-edit
   assert.match(errors.at(-1), /SQL document changed/);
 });
 
-test('result relabeling follows display-only changes and preserves the last label for its original endpoint', async () => {
+test('result relabeling follows promotion and the promoted grid is cleared when the target changes', async () => {
   const { postgresIsolationApproval } = await import('../src/operation-target.ts');
-  const origin = profile();
+  const origin = profile({ production: false });
   origin.postgresSessionAffinity = postgresIsolationApproval(origin);
   await activateFresh({ profiles: [origin] });
   state.vscode.window.activeTextEditor = editor('SELECT id, name FROM t');
@@ -2457,8 +2605,8 @@ test('result relabeling follows display-only changes and preserves the last labe
   state.profiles = [{ ...origin, host: 'different.example', name: 'Replacement' }];
   state.targetChanged();
   assert.equal(result.targetLabel, lastOrigin);
-  assert.match(state.results.sets[0].readOnly, /target changed or was deleted/i);
-  assert.equal(state.results.freezeCalls, freezes + 1);
+  assert.deepEqual(state.results.sets, []);
+  assert.equal(state.results.freezeCalls, freezes);
   assert.equal(state.results.replaceCalls, replacements);
 });
 
@@ -2507,6 +2655,8 @@ test('delete gives cross-tab rollback details and cancellation keeps the profile
   let choice;
   window.showWarningMessage = async (_message, { detail }) => {
     assert.match(detail, /all open query tabs.*Uncommitted work.*rolled back/i);
+    assert.match(detail, /known saved passwords.*cannot be recovered/i);
+    assert.match(detail, /production results are discarded/i);
     return choice;
   };
   try {
@@ -2521,7 +2671,7 @@ test('delete gives cross-tab rollback details and cancellation keeps the profile
 });
 
 test('a MySQL profile requires production confirmation for Oracle-mode sequence access', async () => {
-  await activateFresh({ profiles: [profile({ engine: 'mysql', production: true })] });
+  await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production: true })] });
   const { window } = state.vscode;
   const sql = 'SELECT invoice_seq.NEXTVAL FROM dual';
   window.activeTextEditor = editor(sql);
@@ -2542,7 +2692,7 @@ test('a MySQL profile requires production confirmation for Oracle-mode sequence 
 });
 
 test('production generated views require confirmation before opening and refreshing at the current limit', async () => {
-  const cfg = profile({ engine: 'mysql', production: true });
+  const cfg = writeProfile({ engine: 'mysql', production: true });
   await activateFresh({ profiles: [cfg] });
   const { window } = state.vscode;
   const warning = window.showWarningMessage;
@@ -2675,15 +2825,10 @@ test('a failed production MySQL-family write requires review before another writ
   for (const [engine, sql] of [
     ['mysql', 'UPDATE t SET name = NULL'], ['mariadb', 'WITH ids AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT * FROM ids)'],
   ]) {
-    await activateFresh({ profiles: [profile({ engine, production: true, database: 'public', port: 3306 })] });
+    await activateFresh({ profiles: [writeProfile({ engine, production: true, database: 'public', port: 3306 })] });
     let acknowledge = false;
     let reviews = 0;
-    let inspections = 0;
     window.showWarningMessage = async (message, { detail }, action) => {
-      if (detail.endsWith('SELECT * FROM t')) {
-        assert.match(detail, /part of the statement may have taken effect.*check what changed before retrying/i);
-        inspections++;
-      }
       if (action !== 'Acknowledge Partial Effects') return action;
       reviews++;
       assert.match(message, /review the previous statement.*\nProduction.*Configured login fixture.*Database public/i);
@@ -2703,21 +2848,126 @@ test('a failed production MySQL-family write requires review before another writ
       await state.commands.get('dbClient.clearOutput')();
       state.queryFailure = undefined;
       await execute('SELECT * FROM t');
-      const grid = state.results.sets[0];
-      await state.results.onMessage({ type: 'apply', id: grid.id, changes: { updates: { 0: { 1: 'sample' } }, inserts: [], deletes: [] } });
-      assert.equal(state.applyCalls, 0);
+      assert.deepEqual(state.queryCalls, [sql], 'a possible view read requires review too');
+      await execute('SELECT 1');
       await execute('SHOW WARNINGS');
       await execute('ROLLBACK');
       await execute(sql, 'untitled:retry.sql');
-      assert.deepEqual(state.queryCalls, [sql, 'SELECT * FROM t', 'SHOW WARNINGS', 'ROLLBACK']);
+      assert.deepEqual(state.queryCalls, [sql, 'SELECT 1', 'SHOW WARNINGS', 'ROLLBACK']);
       assert.equal(reviews, 2);
-      assert.equal(inspections, 1);
       acknowledge = true;
       await execute(sql, 'untitled:retry.sql');
-      assert.deepEqual(state.queryCalls, [sql, 'SELECT * FROM t', 'SHOW WARNINGS', 'ROLLBACK', sql]);
+      assert.deepEqual(state.queryCalls, [sql, 'SELECT 1', 'SHOW WARNINGS', 'ROLLBACK', sql]);
       assert.equal(reviews, 3);
     } finally { window.showWarningMessage = warning; }
   }
+});
+
+test('failed and explicitly stopped production view reads gate retries and writes across restarts', async () => {
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  const read = 'SELECT * FROM shop.review_report';
+  const write = 'UPDATE t SET name = NULL WHERE id = 1';
+  const execute = sql => {
+    window.activeTextEditor = editor(sql);
+    return state.commands.get('dbClient.execute')();
+  };
+  for (const engine of ['mysql', 'mariadb']) {
+    const cfg = writeProfile({ engine, production: true, database: 'shop', port: 3306 });
+    await activateFresh({ profiles: [cfg] });
+    const { globalStorageUri } = context;
+    const store = new PartialWriteStore(globalStorageUri.fsPath);
+    if (engine === 'mysql') {
+      state.queryFailure = { sql: read, error: Object.assign(new Error('fixture read failed'), { errno: 1644, sqlState: '45000' }) };
+      await execute(read);
+    } else {
+      let started, interrupt;
+      const running = new Promise(resolve => { started = resolve; });
+      state.queryResponse = sql => sql === read && new Promise((_resolve, reject) => { interrupt = reject; started(); });
+      const run = execute(read);
+      await running;
+      await state.commands.get('dbClient.stop')();
+      assert.equal(state.cancelCalls, 1);
+      interrupt(Object.assign(new Error('Query execution was interrupted'), { errno: 1317, sqlState: '70100' }));
+      await run;
+    }
+    const failed = state.results.output.at(-1);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.notices.partialEffectsPossible, 'dml');
+    assert.equal(failed.notices.outcomeUnknown, false);
+    assert.match(failed.message, /part of the statement may have taken effect.*check what changed before retrying/i);
+    assert.equal(store.pending(cfg).length, 1);
+
+    await activateFresh({ profiles: [cfg], globalStorageUri });
+    const prompts = [];
+    window.showWarningMessage = async (_message, _options, action) => { prompts.push(action); };
+    try {
+      await execute(read);
+      await execute(write);
+      assert.deepEqual(prompts, ['Acknowledge Partial Effects', 'Acknowledge Partial Effects']);
+      assert.deepEqual(state.queryCalls, []);
+      assert.equal(store.pending(cfg).length, 1);
+    } finally { window.showWarningMessage = warning; }
+    await execute(write);
+    assert.deepEqual(state.queryCalls, [write]);
+    assert.deepEqual(store.pending(cfg), []);
+  }
+});
+
+test('a pending partial-effects review created during a relation prompt blocks dispatch and grid writes', async () => {
+  const cfg = writeProfile({ engine: 'mysql', production: true, database: 'public' });
+  await activateFresh({ profiles: [cfg] });
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  const store = new PartialWriteStore(context.globalStorageUri.fsPath);
+  const read = 'SELECT * FROM t';
+  window.activeTextEditor = editor(read);
+  await state.commands.get('dbClient.execute')();
+  assert.ok(state.results.sets?.length, JSON.stringify(state.errors));
+  const grid = state.results.sets[0];
+  const prompts = [];
+  window.showWarningMessage = async (_message, _options, action) => {
+    prompts.push(action);
+    if (action === 'Rerun') {
+      store.record(cfg);
+      return action;
+    }
+  };
+  try {
+    await state.results.onMessage({ type: 'refresh', id: grid.id });
+    assert.deepEqual(state.queryCalls, [read]);
+    assert.match(state.results.output.at(-1).message, /another production statement may have taken effect/i);
+    await state.results.onMessage({ type: 'apply', id: grid.id, changes: { updates: { 0: { 1: 'sample' } }, inserts: [], deletes: [] } });
+    assert.equal(state.applyCalls, 0);
+    assert.deepEqual(prompts, ['Rerun', 'Acknowledge Partial Effects']);
+  } finally { window.showWarningMessage = warning; }
+});
+
+test('a failed production routine or compound statement requires review before another write, also after restart', async () => {
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  let reviews = 0;
+  window.showWarningMessage = async (_message, _options, action) => {
+    if (action !== 'Acknowledge Partial Effects') return action;
+    reviews++;
+  };
+  try {
+    for (const [engine, sql] of [['mysql', 'CALL post_batch(7)'], ['mariadb', 'EXECUTE ins_m'], ['mysql', 'DO touch_m()']]) {
+      const cfg = writeProfile({ engine, production: true, database: 'public', port: 3306 });
+      await activateFresh({ profiles: [cfg] });
+      const store = new PartialWriteStore(context.globalStorageUri.fsPath);
+      window.activeTextEditor = editor(sql);
+      state.queryFailure = { sql, error: Object.assign(new Error('Fixture routine failure'), { sqlState: '45000' }) };
+      await state.commands.get('dbClient.execute')();
+      assert.equal(state.results.output.at(-1).notices.partialEffectsPossible, 'routine');
+      assert.equal(store.pending(cfg).length, 1, sql);
+      await activateFresh({ profiles: [cfg], globalStorageUri: context.globalStorageUri });
+      window.activeTextEditor = editor('UPDATE t SET name = NULL');
+      await state.commands.get('dbClient.execute')();
+      assert.deepEqual(state.queryCalls, [], sql);
+    }
+    assert.equal(reviews, 3);
+  } finally { window.showWarningMessage = warning; }
 });
 
 test('failed development writes keep partial-effects guidance without adding review prompts', async () => {
@@ -2756,6 +3006,36 @@ test('sensitive grid Apply hides server values in notifications and history whil
     assert.equal(entry.sensitive, true, name);
     assert.doesNotMatch(entry.message, /DEMO-ONLY/, name);
   }
+});
+
+test('a routine that ends or fails inside the open MySQL transaction gates the next statement', async () => {
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  const execute = async sql => {
+    window.activeTextEditor = editor(sql);
+    await state.commands.get('dbClient.execute')();
+  };
+  let prompts = 0;
+  window.showWarningMessage = async (_message, { detail }, action) => {
+    if (action !== 'Acknowledge Rollback') return action;
+    prompts++;
+    assert.match(detail, /routine or block failed or ended the open MySQL\/MariaDB transaction/);
+  };
+  try {
+    // A handler that hides a deadlock returns OK without the transaction; one that SIGNALs returns an ERR without status flags.
+    for (const [outcome, gated] of [['ended', true], ['failed', true], ['kept', false]]) {
+      await activateFresh({ profiles: [profile({ engine: 'mysql', production: false })] });
+      await execute('START TRANSACTION');
+      const session = state.connections.sharedDrivers.get('mock');
+      session.inTransaction = true;
+      if (outcome === 'failed') state.queryFailure = { sql: 'CALL p()', error: Object.assign(new Error('transfer failed'), { errno: 1644, sqlState: '45000' }) };
+      if (outcome === 'ended') state.queryResponse = sql => { if (sql === 'CALL p()') session.inTransaction = false; };
+      await execute('CALL p()');
+      await execute('INSERT INTO t VALUES (2)');
+      assert.deepEqual(state.queryCalls, ['START TRANSACTION', 'CALL p()', ...gated ? [] : ['INSERT INTO t VALUES (2)']], outcome);
+    }
+    assert.equal(prompts, 2);
+  } finally { window.showWarningMessage = warning; }
 });
 
 test('SQL editor reports MySQL warning counts without issuing another SQL statement', async () => {
@@ -2838,14 +3118,13 @@ test('production lock failures retain rollback and partial-write guidance and pe
     ['ER_LOCK_WAIT_TIMEOUT', true, /may have rolled back/i],
     ['ER_LOCK_WAIT_TIMEOUT', false, /earlier uncommitted work may still be pending/i],
   ]) {
-    await activateFresh({ profiles: [profile({ engine: 'mysql', production: true, database: 'public' })] });
+    await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production: true, database: 'public' })] });
     state.rollbackOnTimeout = policy;
     state.queryFailure = { sql, error: Object.assign(new Error('Private fixture row'), { code, sqlState: 'HY000' }) };
     const reviews = [];
-    window.showWarningMessage = async (_message, { detail }, action) => {
+    window.showWarningMessage = async (_message, _options, action) => {
       reviews.push(action);
       if (action === 'Acknowledge Partial Effects') return;
-      if (detail.endsWith('SELECT * FROM t')) assert.match(detail, /part of the statement may have taken effect/i);
       return action;
     };
     try {
@@ -2854,18 +3133,18 @@ test('production lock failures retain rollback and partial-write guidance and pe
       assert.equal(failure.notices.partialEffectsPossible, 'dml');
       assert.match(failure.notices.rollbackNotice, guidance);
       await execute('SHOW ERRORS LIMIT 5');
-      await execute('SELECT * FROM t');
+      await execute('SELECT 1');
       await execute('ROLLBACK');
-      assert.deepEqual(reviews, ['Run', 'Run', 'Run']);
+      assert.deepEqual(reviews, ['Run', 'Run']);
       await execute(retry);
-      assert.deepEqual(reviews.slice(3), policy === false ? ['Acknowledge Partial Effects'] : ['Acknowledge Rollback', 'Acknowledge Partial Effects']);
-      assert.deepEqual(state.queryCalls, [sql, 'SHOW ERRORS LIMIT 5', 'SELECT * FROM t', 'ROLLBACK']);
+      assert.deepEqual(reviews.slice(2), policy === false ? ['Acknowledge Partial Effects'] : ['Acknowledge Rollback', 'Acknowledge Partial Effects']);
+      assert.deepEqual(state.queryCalls, [sql, 'SHOW ERRORS LIMIT 5', 'SELECT 1', 'ROLLBACK']);
     } finally { window.showWarningMessage = warning; }
   }
 });
 
 test('pending partial writes survive credential changes and concurrent failures in a second workspace', async () => {
-  const cfg = profile({ engine: 'mysql', production: true, database: 'public' });
+  const cfg = writeProfile({ engine: 'mysql', production: true, database: 'public' });
   const sql = 'UPDATE t SET name = NULL';
   const { window } = state.vscode;
   await activateFresh({ profiles: [cfg], workspaceFolder: true });
@@ -2896,7 +3175,7 @@ test('pending partial writes survive credential changes and concurrent failures 
 });
 
 test('unavailable partial-write storage retains a local review and allows inspection', async t => {
-  const cfg = profile({ engine: 'mysql', production: true, database: 'public' });
+  const cfg = writeProfile({ engine: 'mysql', production: true, database: 'public' });
   await activateFresh({ profiles: [cfg] });
   const { window } = state.vscode;
   const sql = 'UPDATE t SET name = NULL';
@@ -2922,17 +3201,19 @@ test('unavailable partial-write storage retains a local review and allows inspec
   });
   syncBuiltinESMExports();
   try {
+    await execute('SELECT 1');
     await execute('SELECT * FROM t');
+    assert.match(state.errors.at(-1), /could not read pending write reviews/i);
     await execute('ROLLBACK');
     await execute(sql);
     assert.match(state.errors.at(-1), /could not read pending write reviews/i);
-    assert.deepEqual(state.queryCalls, [sql, 'SELECT * FROM t', 'ROLLBACK']);
+    assert.deepEqual(state.queryCalls, [sql, 'SELECT 1', 'ROLLBACK']);
   } finally { readFault.mock.restore(); syncBuiltinESMExports(); }
 
   const warning = window.showWarningMessage;
   window.showWarningMessage = async (_message, _options, action) => { assert.equal(action, 'Acknowledge Partial Effects'); };
   try { await execute(sql); } finally { window.showWarningMessage = warning; }
-  assert.deepEqual(state.queryCalls, [sql, 'SELECT * FROM t', 'ROLLBACK']);
+  assert.deepEqual(state.queryCalls, [sql, 'SELECT 1', 'ROLLBACK']);
 });
 
 test('an uncertain SQL response stays gated even after results from the old session disappear', async () => {
@@ -2956,14 +3237,14 @@ test('an uncertain SQL response stays gated even after results from the old sess
 
 test('MySQL and MariaDB DDL warns before dispatch and retains earlier-commit guidance in history', async () => {
   for (const engine of ['mysql', 'mariadb']) {
-    const cfg = profile({ engine, port: 3306, production: true });
+    const cfg = writeProfile({ engine, port: 3306, production: true });
     await activateFresh({ profiles: [cfg] });
     const { window } = state.vscode;
     const warning = window.showWarningMessage;
     const details = [];
     window.showWarningMessage = async (message, options, action) => {
       assert.match(message, /Configured login fixture/);
-      assert.match(message, /Effective account unverified/);
+      assert.match(message, engine === 'mysql' ? /Effective account fixture@localhost/ : /Effective account unverified/);
       assert.ok(!state.queryCalls.includes(window.activeTextEditor.document.getText()));
       details.push(options.detail);
       return action;
@@ -3047,7 +3328,7 @@ test('a development MySQL-family confirmation without Performance Schema reads t
   const prompts = [];
   window.showWarningMessage = async (message, { detail }, action) => { prompts.push({ message, detail }); return action; };
   // MariaDB ships with performance_schema off, so the original session cannot be matched from another connection.
-  state.schemaConfirmationFailure = new ConnectionActionError('Could not verify the original MySQL session.');
+  state.schemaConfirmationFailure = new MySqlSessionUnavailableError('Could not verify the original MySQL session.');
   try {
     window.activeTextEditor = editor('DROP TABLE t');
     await state.commands.get('dbClient.execute')();
@@ -3058,8 +3339,8 @@ test('a development MySQL-family confirmation without Performance Schema reads t
   assert.deepEqual(state.queryCalls, ['DROP TABLE t']);
 });
 
-test('a received write remains successful and shows a read-only result after profile removal', async () => {
-  await activateFresh({ profiles: [profile()] });
+test('a received development write remains successful and shows a read-only result after profile removal', async () => {
+  await activateFresh({ profiles: [profile({ production: false })] });
   const sql = 'UPDATE t SET name = NULL WHERE id = 1 RETURNING id';
   state.queryResponse = query => {
     if (query !== sql) return;
@@ -3445,6 +3726,125 @@ test('CSV Export uses the full database buffer even when the grid displays a BLO
   assert.equal(state.exported, `id,name\r\n0x${bytes.toString('hex')},'=1+1`);
 });
 
+test('production profile retirement clears editable and read-only tabs and expires pending CSV dialogs', async () => {
+  for (const command of ['disconnect', 'deleteConnection', 'editConnection']) {
+    const cfg = verifiedPostgresProfile({ production: true });
+    await activateFresh({ profiles: [cfg] });
+    const { window, Uri } = state.vscode;
+    window.activeTextEditor = editor('SELECT * FROM t; SELECT 1');
+    await state.commands.get('dbClient.execute')();
+    const [editable, readOnly] = state.results.sets;
+    assert.equal(editable.readOnly, undefined);
+    assert.ok(readOnly.readOnly);
+    const save = window.showSaveDialog, warn = window.showWarningMessage;
+    const retire = state.commands.get('dbClient.' + command);
+    const dialog = Promise.withResolvers();
+    let opened = 0;
+    window.showSaveDialog = () => { opened++; return dialog.promise; };
+    try {
+      state.results.onMessage({ type: 'dirty', value: true });
+      if (command !== 'editConnection') {
+        window.showWarningMessage = async () => undefined;
+        await retire();
+        assert.deepEqual(state.results.sets, [editable, readOnly]);
+        window.showWarningMessage = warn;
+      }
+      state.connectionDraft = { cfg, password: 'rotated' };
+      const exporting = state.results.onMessage({ type: 'export', id: readOnly.id });
+      assert.equal(opened, 1);
+      await retire();
+      assert.deepEqual(state.results.sets, []);
+      assert.deepEqual(state.connections.retainedResultProfiles(), []);
+      dialog.resolve(Uri.file('/fixture.csv'));
+      await exporting;
+      for (const { id } of [editable, readOnly]) await state.results.onMessage({ type: 'export', id });
+      assert.equal(opened, 1);
+      assert.equal(state.exported, undefined);
+    } finally { window.showSaveDialog = save; window.showWarningMessage = warn; }
+  }
+});
+
+test('production results remain tied to the original target through loss, downgrade and cross-window changes', async () => {
+  const cfg = verifiedPostgresProfile({ production: true, passwordKey: 'a', targetRevision: 1 });
+  for (const replacement of [undefined, { passwordKey: 'b' }, { targetRevision: 2 }, { host: 'new.example' }]) {
+    await activateFresh({ profiles: [cfg] });
+    state.vscode.window.activeTextEditor = editor('SELECT * FROM t');
+    await state.commands.get('dbClient.execute')();
+    state.connections.lostIds.add(cfg.id);
+    state.targetChanged();
+    assert.ok(state.results.sets[0].readOnly);
+    const id = state.results.sets[0].id;
+    const renamed = { ...cfg, production: false, name: 'Renamed' };
+    state.profiles = [renamed];
+    state.targetChanged();
+    assert.equal(state.results.sets[0].id, id);
+    state.profiles = replacement ? [{ ...renamed, ...replacement }] : [];
+    state.targetChanged();
+    assert.deepEqual(state.results.sets, []);
+    await state.results.onMessage({ type: 'export', id });
+    assert.equal(state.exported, undefined);
+  }
+});
+
+test('a CSV save or panel restore checks profile retirement even before the next poll', async () => {
+  for (const action of ['export', 'restore']) {
+    const cfg = verifiedPostgresProfile({ production: true });
+    await activateFresh({ profiles: [cfg] });
+    const { window, Uri } = state.vscode;
+    window.activeTextEditor = editor('SELECT 1');
+    await state.commands.get('dbClient.execute')();
+    const id = state.results.sets[0].id;
+    const save = window.showSaveDialog;
+    window.showSaveDialog = async () => { state.profiles = []; return Uri.file('/fixture.csv'); };
+    try {
+      if (action === 'export') await state.results.onMessage({ type: 'export', id });
+      else { state.profiles = []; state.results.beforeRestore(); }
+      assert.deepEqual(state.results.sets, []);
+      assert.equal(state.exported, undefined);
+    } finally { window.showSaveDialog = save; }
+  }
+});
+
+test('late production Run, Refresh and Apply completions cannot restore retired tabs', async () => {
+  for (const [action, polled] of [['run', true], ['refresh', true], ['apply', true], ['apply', false]]) {
+    const cfg = verifiedPostgresProfile({ production: true });
+    await activateFresh({ profiles: [cfg] });
+    const execute = state.commands.get('dbClient.execute');
+    state.vscode.window.activeTextEditor = editor('SELECT * FROM t');
+    await execute();
+    const id = state.results.sets[0].id;
+    const done = Promise.withResolvers();
+    state.applyMode = 'waiting';
+    state.applyWait = done.promise;
+    state.queryResponse = sql => sql === 'SELECT * FROM t' ? done.promise : undefined;
+    const pending = action === 'run' ? execute() : state.results.onMessage({ type: action, id,
+      changes: { updates: { 0: { 1: 'private edit' } }, inserts: [], deletes: [] } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(state.results.busy, true);
+    state.profiles = [];
+    if (polled) {
+      state.targetChanged();
+      assert.deepEqual(state.results.sets, []);
+    }
+    done.resolve({ fields: ['id'], raw: [], rows: [[1]], command: 'SELECT' });
+    await pending;
+    assert.deepEqual(state.results.sets, []);
+    assert.equal(state.results.output.at(-1).ok, true);
+  }
+});
+
+test('production UPDATE counts reach history independently of warning text and command tag', async () => {
+  await activateFresh({ profiles: [writeProfile({ engine: 'mysql', database: 'public', production: true })] });
+  const sql = "UPDATE t SET name = 'private' WHERE id = 1";
+  state.queryResponse = query => query === sql ? { fields: [], raw: [], rows: [], affected: 2, changed: 0,
+    warnings: 1, warning: 'private server warning', command: 'private command' } : undefined;
+  state.vscode.window.activeTextEditor = editor(sql);
+  await state.commands.get('dbClient.execute')();
+  assert.deepEqual(state.queryCalls, [sql]);
+  assert.equal(state.results.output[0].production, true);
+  assert.deepEqual(state.results.output[0].notices, { affected: 2, changed: 0, warningCount: 1 });
+});
+
 test('clearing results confirms dirty drafts and invalidates an already-open CSV save dialog', async () => {
   await activateFresh();
   const { window } = state.vscode;
@@ -3473,14 +3873,14 @@ test('clearing results confirms dirty drafts and invalidates an already-open CSV
 
 test('saving a profile whose MySQL sessions cannot be verified warns first and still allows saving', async () => {
   await activateFresh();
-  const cfg = profile({ id: 'new-prod', name: 'Orders', engine: 'mysql', production: true });
+  const cfg = writeProfile({ id: 'new-prod', name: 'Orders', engine: 'mysql', production: true });
   const { window } = state.vscode;
   const warning = window.showWarningMessage;
   const prompts = [];
   let approve = false;
   window.showWarningMessage = async (message, { detail }, action) => {
     prompts.push(message);
-    assert.match(detail, /performance_schema\.session_account_connect_attrs.*Select Rows, reads the current database on the SQL session itself.*ROW_COUNT\(\).*KILL QUERY.*read-only.*PROCESSLIST_ID, ATTR_NAME and ATTR_VALUE/);
+    assert.match(detail, /performance_schema\.session_account_connect_attrs.*production writes.*Select Rows, are refused.*ROW_COUNT\(\).*ROLLBACK remain available.*KILL QUERY.*read-only.*PROCESSLIST_ID, ATTR_NAME and ATTR_VALUE/);
     assert.doesNotMatch(detail, /performance_schema\.threads|variables_by_thread|SELECT command denied/);
     if (approve) return action;
   };
@@ -3500,11 +3900,11 @@ test('saving a profile whose MySQL sessions cannot be verified warns first and s
   assert.equal(state.savedProfiles.length, 2);
 });
 
-test('without Performance Schema a MySQL confirmation reads the database on the SQL session and says so', async () => {
-  await activateFresh({ profiles: [profile({ engine: 'mysql', production: true })] });
+test('a production MySQL write requires an independent session check before review and again before dispatch', async () => {
+  await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production: true })] });
   const { window } = state.vscode;
   const warning = window.showWarningMessage;
-  const unavailable = () => new ConnectionActionError('Could not verify the original MySQL session identity.');
+  const unavailable = () => new MySqlSessionUnavailableError('Could not verify the original MySQL session identity.');
   const prompts = [];
   window.showWarningMessage = async (message, { detail }, action) => { prompts.push({ message, detail }); return action; };
   try {
@@ -3512,10 +3912,10 @@ test('without Performance Schema a MySQL confirmation reads the database on the 
     state.currentSchema = 'sales';
     window.activeTextEditor = editor('UPDATE t SET name = NULL');
     await state.commands.get('dbClient.execute')();
-    assert.match(prompts[0].message, /Database sales \(session default\)/);
-    assert.match(prompts[0].detail, /read on the session itself\. The previous statement's ROW_COUNT\(\)/);
-    assert.equal(state.currentSchemaReads, 2, 'the recheck reads the same way');
-    assert.deepEqual(state.queryCalls, ['UPDATE t SET name = NULL']);
+    assert.equal(prompts.length, 0);
+    assert.match(state.errors.at(-1), /verify the original MySQL session identity/);
+    assert.equal(state.currentSchemaReads, 0);
+    assert.deepEqual(state.queryCalls, []);
 
     // A recheck never starts an undisclosed read on the SQL session.
     state.schemaConfirmationFailure = undefined;
@@ -3525,16 +3925,17 @@ test('without Performance Schema a MySQL confirmation reads the database on the 
       return action;
     };
     await state.commands.get('dbClient.execute')();
-    assert.match(prompts[1].message, /Database public \(session default\)/);
-    assert.doesNotMatch(prompts[1].detail, /read on the session itself/);
-    assert.equal(state.currentSchemaReads, 2);
-    assert.deepEqual(state.queryCalls, ['UPDATE t SET name = NULL']);
+    assert.match(prompts[0].message, /Database public \(session default\)/);
+    assert.doesNotMatch(prompts[0].detail, /read on the session itself/);
+    assert.equal(state.currentSchemaReads, 0);
+    assert.deepEqual(state.queryCalls, []);
+    assert.match(state.results.output.at(-1).notices.notRunGuidance, /verify the original MySQL session identity/);
   } finally { window.showWarningMessage = warning; }
 });
 
-test('a MySQL result refresh reads the database on the SQL session only when its rerun is confirmed', async () => {
+test('a MySQL relation refresh preserves diagnostics when independent verification fails', async () => {
   for (const production of [true, false]) {
-    await activateFresh({ profiles: [profile({ engine: 'mysql', production })] });
+    await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production })] });
     const { window } = state.vscode;
     const warning = window.showWarningMessage;
     const details = [];
@@ -3543,19 +3944,15 @@ test('a MySQL result refresh reads the database on the SQL session only when its
       window.activeTextEditor = editor('SELECT * FROM t');
       await state.commands.get('dbClient.execute')();
       assert.ok(state.results.sets?.length, JSON.stringify(state.errors));
-      state.schemaConfirmationFailure = new ConnectionActionError('Could not verify the original MySQL session identity.');
+      state.schemaConfirmationFailure = new MySqlSessionUnavailableError('Could not verify the original MySQL session identity.');
       const refresh = () => state.results.onMessage({ type: 'refresh', id: state.results.sets[0].id });
       await refresh();
-      if (production) {
-        assert.match(details.at(-1), /read on the session itself/);
-        assert.deepEqual(state.queryCalls, ['SELECT * FROM t', 'SELECT * FROM t']);
-      } else {
-        assert.equal(state.currentSchemaReads, 0);
-        assert.deepEqual(state.queryCalls, ['SELECT * FROM t']);
-        state.schemaConfirmationFailure = undefined;
-        await refresh();
-        assert.deepEqual(state.queryCalls, ['SELECT * FROM t', 'SELECT * FROM t']);
-      }
+      assert.equal(details.length, production ? 1 : 0);
+      assert.equal(state.currentSchemaReads, 0);
+      assert.deepEqual(state.queryCalls, ['SELECT * FROM t']);
+      state.schemaConfirmationFailure = undefined;
+      await refresh();
+      assert.deepEqual(state.queryCalls, ['SELECT * FROM t', 'SELECT * FROM t']);
     } finally { window.showWarningMessage = warning; }
   }
 });
@@ -3647,4 +4044,165 @@ test('CSV Export warns before writing a truncated result', async () => {
     assert.equal(state.exported, 'id,name\r\n1,Ada');
   } finally { window.showWarningMessage = warning; }
   assert.deepEqual(prompts, ['Export only the 1 row in this result?', 'Export only the 1 row in this result?']);
+});
+
+test('Run All stops between statements when another window edits only Production, even if the flag changes back', async () => {
+  const { ProfileStore } = await import('../src/profile-store.ts');
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  const first = 'UPDATE t SET n = 1 WHERE id = 1';
+  const second = 'UPDATE t SET n = 2 WHERE id = 2';
+  try {
+    for (const engine of ['mysql', 'mariadb', 'postgres']) {
+      for (const production of [true, false]) {
+        await activateFresh();
+        const storage = context.globalStorageUri.fsPath;
+        const running = new ProfileStore(storage), otherWindow = new ProfileStore(storage);
+        const createProfile = engine === 'postgres' ? verifiedPostgresProfile : writeProfile;
+        const cfg = createProfile({ engine, production, profileRevision: 1, targetRevision: 1 });
+        running.publish(cfg.id, 1, cfg);
+        state.connections.list = () => running.list([]);
+        const reviews = [];
+        window.showWarningMessage = async (_message, { detail }, action) => { reviews.push(detail); return action; };
+        let finish;
+        state.queryResponse = sql => {
+          if (sql !== first) return;
+          return new Promise(resolve => { finish = resolve; });
+        };
+        window.activeTextEditor = editor(first + ';\n' + second);
+        const batch = state.commands.get('dbClient.execute')();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(typeof finish, 'function', JSON.stringify(state.errors));
+        otherWindow.publish(cfg.id, 2, { ...cfg, production: !production, profileRevision: 2 });
+        if (engine === 'mariadb') otherWindow.publish(cfg.id, 3, { ...cfg, profileRevision: 3 });
+        finish({ fields: [], raw: [], rows: [], command: 'UPDATE', affected: 1 });
+        await batch;
+        assert.deepEqual(state.queryCalls.filter(sql => /^UPDATE/.test(sql)), [first]);
+        assert.deepEqual(reviews, production ? [first] : []);
+        assert.equal(state.results.output[0].ok, true);
+        assert.match(state.results.output[1].notices.notRunGuidance, /Production setting changed/i);
+        assert.equal(state.results.output[1].production, true);
+      }
+    }
+  } finally { window.showWarningMessage = warning; }
+});
+
+test('an in-place Production change while the results panel is locking cancels Run before review', async () => {
+  for (const production of [true, false]) {
+    await activateFresh();
+    state.production = production;
+    state.vscode.window.activeTextEditor = editor('UPDATE t SET n = 1 WHERE id = 1');
+    const execution = state.commands.get('dbClient.execute')();
+    state.production = !production;
+    await execution;
+    assert.deepEqual(state.queryCalls, []);
+    assert.match(state.errors.at(-1), /Production setting changed/i);
+  }
+});
+
+test('an in-place Production change during statement approval cancels the approved SQL in either direction', async () => {
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  try {
+    for (const production of [true, false]) {
+      const cfg = writeProfile({ engine: 'mysql', production });
+      await activateFresh({ profiles: [cfg] });
+      window.activeTextEditor = editor('DELETE FROM t');
+      window.showWarningMessage = async (_message, _options, action) => { cfg.production = !production; return action; };
+      await state.commands.get('dbClient.execute')();
+      assert.deepEqual(state.queryCalls, []);
+      assert.match(state.errors.at(-1), /Production setting changed/i);
+    }
+  } finally { window.showWarningMessage = warning; }
+});
+
+test('a stale MySQL grid cannot be applied or refreshed after either Production change', async () => {
+  for (const production of [true, false]) {
+    const cfg = writeProfile({ engine: 'mysql', production });
+    await activateFresh({ profiles: [cfg] });
+    state.vscode.window.activeTextEditor = editor('SELECT * FROM t');
+    await state.commands.get('dbClient.execute')();
+    const id = state.results.sets[0].id;
+    cfg.production = !production;
+    await state.results.onMessage({ type: 'refresh', id });
+    await state.results.onMessage({ type: 'apply', id, changes: { updates: {}, inserts: [{ 1: 'Ada' }], deletes: [] } });
+    assert.deepEqual(state.queryCalls, ['SELECT * FROM t']);
+    assert.equal(state.backendWrites, 0);
+    assert.equal(state.errors.filter(e => /Production setting changed/i.test(e)).length, 2);
+  }
+});
+
+test('production ROW_COUNT writes preserve diagnostics or stop before dispatch when metadata becomes unavailable', async () => {
+  const first = 'UPDATE t SET n = 1 WHERE id = 1';
+  const second = 'UPDATE t SET n = 2 WHERE id = 2 AND ROW_COUNT() = -1';
+  for (const engine of ['mysql', 'mariadb']) {
+    for (const unavailable of ['never', 'at start', 'after first']) {
+      await activateFresh({ profiles: [writeProfile({ engine, production: true })] });
+      const failure = new MySqlSessionUnavailableError('Cannot verify SQL session.');
+      if (unavailable === 'at start') state.schemaConfirmationFailure = failure;
+      let affected = 0;
+      state.queryResponse = sql => {
+        if (sql === first && unavailable === 'after first') state.schemaConfirmationFailure = failure;
+        if (sql === second && state.currentSchemaReads) affected++;
+      };
+      state.vscode.window.activeTextEditor = editor(first + ';\n' + second);
+      await state.commands.get('dbClient.execute')();
+      assert.deepEqual(state.queryCalls, unavailable === 'never' ? [first, second] : unavailable === 'at start' ? [] : [first]);
+      if (unavailable === 'at start') assert.match(state.errors.at(-1), /Cannot verify SQL session/);
+      if (unavailable === 'after first') assert.match(state.results.output.at(-1).notices.notRunGuidance, /Cannot verify SQL session/);
+      assert.equal(state.currentSchemaReads, 0);
+      assert.equal(affected, 0);
+      state.schemaConfirmationFailure = failure;
+      state.vscode.window.activeTextEditor = editor('SELECT 1; SHOW WARNINGS; ROLLBACK');
+      await state.commands.get('dbClient.execute')();
+      assert.deepEqual(state.queryCalls.slice(-3), ['SELECT 1', 'SHOW WARNINGS', 'ROLLBACK']);
+      assert.equal(state.currentSchemaReads, 0);
+    }
+  }
+});
+
+test('conflicting MySQL identity always stops confirmation, even after a development fallback', async () => {
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  try {
+    for (const production of [true, false]) {
+      for (const mismatchBeforePrompt of [true, false]) {
+        await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production })] });
+        const mismatch = new MySqlSessionMismatchError('The metadata session reached a different MySQL server.');
+        if (mismatchBeforePrompt) state.schemaConfirmationFailure = mismatch;
+        else if (!production) state.schemaConfirmationFailure = new MySqlSessionUnavailableError('Missing connection attributes.');
+        const prompts = [];
+        window.showWarningMessage = async (message, _options, action) => {
+          prompts.push(message);
+          state.schemaConfirmationFailure = mismatch;
+          return action;
+        };
+        window.activeTextEditor = editor('DROP TABLE t');
+        await state.commands.get('dbClient.execute')();
+        assert.equal(prompts.length, mismatchBeforePrompt ? 0 : 1);
+        assert.deepEqual(state.queryCalls, []);
+        assert.equal(state.currentSchemaReads, !mismatchBeforePrompt && !production ? 1 : 0);
+        assert.match(mismatchBeforePrompt ? state.errors.at(-1) : state.results.output.at(-1).notices.notRunGuidance, /different MySQL server/);
+      }
+    }
+  } finally { window.showWarningMessage = warning; }
+});
+
+test('production grid Apply rechecks MySQL session identity after the modal', async () => {
+  await activateFresh({ profiles: [writeProfile({ engine: 'mysql', production: true })] });
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  window.activeTextEditor = editor('SELECT * FROM t');
+  await state.commands.get('dbClient.execute')();
+  window.showWarningMessage = async (_message, _options, action) => {
+    state.schemaConfirmationFailure = new MySqlSessionMismatchError('The metadata session reached a different MySQL server.');
+    return action;
+  };
+  try {
+    await state.results.onMessage({ type: 'apply', id: state.results.sets[0].id,
+      changes: { updates: {}, inserts: [{ 1: 'Ada' }], deletes: [] } });
+    assert.equal(state.backendWrites, 0);
+    assert.equal(state.currentSchemaReads, 0);
+    assert.match(state.errors.at(-1), /different MySQL server/);
+  } finally { window.showWarningMessage = warning; }
 });

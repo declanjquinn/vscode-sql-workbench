@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { Connections, Navigator, ObjectInfo, promptConnection, reviseConnection, errText, connectionErrorText, lockWaitSeconds } from './navigator.ts';
 import type { Node, QueryScope } from './navigator.ts';
-import { ConnectionActionError } from './connection-error.ts';
+import { ConnectionActionError, MySqlSessionUnavailableError } from './connection-error.ts';
 import { unverifiedStorageUri } from './private-file.ts';
 import { ResultsView, implicitCommitHistory, partialEffectsHistory, partialEffectsStorageFailure } from './results.ts';
 import { SchemasView, schemasViewId } from './schemas-view.ts';
@@ -12,12 +12,12 @@ import type { QueryText } from './query-editor.ts';
 import type { GridSet, HistoryNotices } from './results.ts';
 import { schemas, tables, columns, columnNames, tableNames, editTarget, applyEdits, binaryColumns, canIdentifyMySqlTable, CommitOutcomeUnknownError,
   UserTransactionRolledBackError, PostgresEncodingError, acknowledgeRollback, transactionRollbackNotice, recordStatementRollback, serverError,
-  statementCompletionUnknown, currentCatalogSnapshot, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from './drivers.ts';
+  recordRoutineRollback, statementCompletionUnknown, currentCatalogSnapshot, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from './drivers.ts';
 import type { Column, ConnConfig, Driver, ObjectDetail, Result } from './drivers.ts';
 import { splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, endsPostgresTransaction, postgresEncodingCommand, readsOnly, setsSession, requiresPostgresSessionAffinity,
   requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
 import type { EditTarget, QueryMarker } from './sql.ts';
-import { connectionTarget, endpointTarget, hasPostgresSessionAffinity, matchesQueryBinding, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
+import { connectionTarget, endpointTarget, hasPostgresSessionAffinity, matchesQueryBinding, mysqlProductionAccess, mysqlReadOnlyMessage, requireMySqlUserStatement, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
   canRollbackPostgresSession, postgresIsolationRequired, requirePostgresUserStatement, commandMessage, displayLabel, displayName, displaySql, hasHiddenNameChars, mysqlGridProofRequired, hasMySqlCancellationChoice } from './operation-target.ts';
 import { resultBudgetBytes, resultBudgetLabel } from './result-budget.ts';
 import { containsCredentialSql } from './query-history.ts';
@@ -33,10 +33,11 @@ type ResultSource = (TableRef & { view?: boolean }) | 'unknown' | 'multiple';
 type TablePreview = { statement: string; rowLimit: number; relation: TableRef; view: boolean };
 interface Live {
   cfg: ConnConfig; driver: Driver; sql: string; rows: unknown[][]; target?: EditTarget; grid: GridSet;
+  production: boolean;
   scope?: EditorQueryScope; sessionSchema?: string; resultSchema?: string; database?: string;
   tablePreview?: TablePreview; source?: ResultSource; retainedBytes: number; historySensitive?: boolean; privateGrid?: boolean;
 }
-type RunningOperation = { driver: Driver; cfg: ConnConfig; cancel?: Promise<void>; auxiliary: boolean };
+type RunningOperation = { driver: Driver; cfg: ConnConfig; cancel?: Promise<void>; cancelDeadline?: ReturnType<typeof setTimeout>; auxiliary: boolean };
 interface Execution { stop: AbortController; operation?: RunningOperation; readonly stopped: boolean; mysqlSchemaOnSession?: boolean }
 type StatementApproval = { profile: ConnConfig; database?: string; implicitCommit?: boolean; productionAtStart?: boolean; verify?: () => Promise<void> };
 class StatementDispatchError extends Error {
@@ -75,7 +76,6 @@ const encodingPreflightFailure = 'The SQL statement was not sent. The PostgreSQL
 const connectionFailure = 'Could not open the database connection. Verify its target, TLS settings, and login in Edit Connection.';
 const catalogFailure = 'Could not read the database catalog. Check the connection and catalog permissions, then try again.';
 const targetCheckFailure = 'Could not verify the current PostgreSQL database or role. Check the connection before trying again.';
-const partialEffectsCheckFailure = 'Could not check for earlier statements with possible partial effects. Check what changed before retrying a write.';
 const resultSessionEnded = 'The SQL session ended. Run the query again before editing.';
 const implicitCommitWarning = 'This statement may implicitly commit earlier uncommitted work, even if the statement fails.';
 const mysqlSchemaOnSessionNotice = 'Performance Schema cannot show this SQL session to another connection, so its database was read on the session itself. ' +
@@ -222,14 +222,26 @@ export function activate(ctx: vscode.ExtensionContext) {
   };
   const savedTarget = (cfg: ConnConfig) => conns.list().find(c => c.id === cfg.id && sameRetainedTarget(c, cfg));
   const savedProfile = (cfg: ConnConfig) => savedTarget(cfg) ?? cfg;
+  // Some edits retain the SQL session. Pin the revision so a change and reversal between
+  // two checks still invalidate the operation, even if the settings match again.
+  const checkExecutionProfile = (start: ConnConfig, current = conns.currentProfile(start)) => {
+    if (current.production !== start.production || current.profileRevision !== start.profileRevision) {
+      throw new ConnectionActionError('The saved connection or its Production setting changed. Review the target and run the query again from the editor.');
+    }
+    return { ...current };
+  };
   const privateHistory = (cfg: ConnConfig, approved?: ConnConfig) => {
     if (cfg.production !== false || (approved && approved.production !== false)) return true;
-    try { return conns.currentProfile(cfg).production !== false; }
+    try {
+      const current = conns.currentProfile(cfg);
+      return current.production !== false || current.profileRevision !== cfg.profileRevision;
+    }
     catch { return true; }
   };
   const databaseAction = <T>(cfg: ConnConfig, task: Promise<T>, fallback: string, signal?: AbortSignal, sensitive = false): Promise<T> => task.catch(error => {
     signal?.throwIfAborted();
-    if (error instanceof PostgresEncodingError || !sensitive && !privateHistory(cfg) && !containsCredentialSql(errText(error))) throw error;
+    if (error instanceof PostgresEncodingError || error instanceof MySqlSessionUnavailableError ||
+        !sensitive && !privateHistory(cfg) && !containsCredentialSql(errText(error))) throw error;
     throw new ConnectionActionError(connectionErrorText(error, fallback));
   });
   const catalogRequest = <T>(cfg: ConnConfig, action: (driver: Driver) => Promise<T>, signal?: AbortSignal, sensitive?: boolean) =>
@@ -442,7 +454,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       cfg: active, schema: active && conns.defaults.get(active.id), bound: false, scope: undefined,
     };
     status.backgroundColor = cfg?.production ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
-    const prod = cfg?.production ? 'Production · ' : '';
+    const prod = cfg?.production ? mysqlProductionAccess(cfg) === 'read' ? 'Production · Read-only · ' : 'Production · ' : '';
     if (bound) {
       const ready = cfg && (scope || schema);
       status.text = ready ? `$(database) ${prod}${displayLabel(cfg.name)} · ${schema === undefined ? '(no schema)' : displayLabel(schema)}` : '$(database) Choose Query Target';
@@ -454,7 +466,32 @@ export function activate(ctx: vscode.ExtensionContext) {
     status.command = 'dbClient.switchConnection';
     status.tooltip = cfg ? targetLabel(cfg, schema) + '. Click to switch.' : 'Choose a database connection.';
   };
+  function canRetainResult(set: Live) {
+    let saved: ConnConfig | undefined;
+    try { saved = savedTarget(set.cfg); }
+    catch { /* An unverifiable target cannot retain production rows. */ }
+    // Never downgrade a grid that was produced or subsequently classified as production.
+    if (saved && saved.production !== false) set.production = true;
+    return !set.production || (!!saved && !conns.isDisconnected(set.cfg.id));
+  }
+  function removeResults(predicate: (set: Live) => boolean) {
+    const removed = new Set(live.filter(predicate).map(set => set.grid.id));
+    if (!removed.size) return;
+    live = live.filter(set => !removed.has(set.grid.id));
+    if (!live.some(set => set.target || set.grid.frozen)) dirty = false;
+    results.remove(removed);
+  }
+  function retireResults(id: string, reason: string) {
+    removeResults(set => set.cfg.id === id && set.production);
+    for (const [index, set] of live.entries()) {
+      if (set.cfg.id === id && (set.target || set.grid.frozen)) finishGrid(index, set, reason);
+    }
+  }
+  const discardStaleResults = () => removeResults(set => !canRetainResult(set));
+  conns.retainedResultProfiles = () => live.filter(set => set.production).map(set => set.cfg);
+  results.beforeRestore = discardStaleResults;
   const targetChanged = () => {
+    discardStaleResults();
     columnCache.clear();
     queryEditor.syncCompletionTarget();
     paint();
@@ -488,7 +525,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     const label = targetLabel(current, schema, 'result', undefined, {}) + '\n' +
       (scope ? `Bound query · ${displayName(scope.bindingUri)}` : 'Shared SQL session');
     if (!await confirm(`Review the previous SQL session before continuing.\n${label}`, 'Continue',
-      'SQL Workbench cannot verify all recovery records from previous sessions. Check what committed and which schema is selected before starting a new session.')) return false;
+      'SQL Workbench cannot verify all recovery records from previous sessions. Check what committed and which schema is selected before starting a new session. Use persistent local VS Code profile storage. Temporary or unsupported volumes can repeat this warning after restart.')) return false;
     if (key !== recoveryKey(conns.currentProfile(cfg), scope)) throw new Error('The connection changed during session review. Review the target and try again.');
     reviewedSessions.add(key);
     return true;
@@ -581,12 +618,12 @@ export function activate(ctx: vscode.ExtensionContext) {
       }
     }
     if (sessionWarning && !(await confirm(`${displayName(r.cfg.name)} cannot verify its SQL sessions. Save anyway?`, 'Save Anyway',
-      `This login cannot read its own sessions' dbclient_session attribute in performance_schema.session_account_connect_attrs. ` +
-      'Until it can, each production confirmation, including Select Rows, reads the current database on the SQL session itself, ' +
-      'which discards the previous statement\'s ROW_COUNT(), FOUND_ROWS() and, on MySQL, its warnings. ' +
-      'Stop closes the connection instead of running KILL QUERY, so a running statement may still commit; ' +
-      'SQL with non-ASCII text is refused; and result grids are read-only. ' +
-      'Ask your DBA to enable Performance Schema and allow this login to read the PROCESSLIST_ID, ATTR_NAME and ATTR_VALUE ' +
+      'A second connection could not verify this session using performance_schema.session_account_connect_attrs. ' +
+      'Until verification succeeds, production writes and queries requiring confirmation, including Select Rows, are refused to preserve ROW_COUNT(), FOUND_ROWS() and warnings. ' +
+      'Simple scalar checks, SHOW WARNINGS and ROLLBACK remain available. ' +
+      'If Stop cannot verify the session for KILL QUERY, it closes the connection and a running statement may still commit. ' +
+      'Without connection attributes, SQL with non-ASCII text is refused and result grids are read-only. ' +
+      'Ask your DBA to check routing, enable Performance Schema and allow this login to read the PROCESSLIST_ID, ATTR_NAME and ATTR_VALUE ' +
       'columns of performance_schema.session_account_connect_attrs.'))) return;
     const previousEffective = old && conns.list().find(cfg => cfg.id === old.id);
     const replacesSession = !!old && (!sameRetainedTarget(old, r.cfg) ||
@@ -594,20 +631,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       (r.password !== undefined && (!old.passwordKey || r.password !== testedSavedPassword)));
     const saved = await conns.save(r.cfg, r.password, old, testedSavedPassword, () =>
       confirm(`Save the new connection settings for ${displayName(old?.name ?? r.cfg.name)}?`, 'Close and Save',
-        `This closes sessions using the old settings across VS Code windows and rolls back uncommitted work. Unapplied grid edits for this connection are discarded. Cancel to finish the transaction first.`));
+        `This closes sessions using the old settings across VS Code windows and rolls back uncommitted work. Unapplied grid edits for this connection are discarded and production results are cleared. Cancel to finish the transaction first.`));
     if (!saved) return;
     if (!old && usedStore?.conservativeRecovery) {
       const created = conns.list().find(cfg => cfg.id === r.cfg.id);
       if (created) reviewedSessions.add(recoveryKey(created));
     }
-    if (replacesSession) {
-      for (let index = 0; index < live.length; index++) {
-        const set = live[index];
-        if (set.cfg.id === old!.id && (set.target || set.grid.frozen)) {
-          finishGrid(index, set, 'The connection settings changed. Run the query again before editing.');
-        }
-      }
-    }
+    if (replacesSession) retireResults(old!.id, 'The connection settings changed. Run the query again before editing.');
     if (!conns.active) await conns.setActive(r.cfg);
     if (old && conns.list().length === 1) navView.refresh();
   }
@@ -807,21 +837,19 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
   }
 
-  /** `confirming`: the caller's confirmation discloses a MySQL read on the SQL session itself. */
+  /** Only a disclosed development check can read MySQL's database on the SQL session itself. */
   async function effectiveSchema(job: Execution, cfg: ConnConfig, driver: Driver, sensitive?: boolean, confirming = false) {
     if (cfg.engine === 'postgres') return databaseAction(cfg, withRunningDriver(job, cfg, driver, () => driver.currentSchema()),
       'Could not verify the current PostgreSQL schema. Check the connection before trying again.', job.stop.signal, sensitive);
-    // A SELECT on the SQL session would overwrite the user's MySQL diagnostics and ROW_COUNT(), so only a confirmation that says so reads there.
-    const onSession = () => databaseAction(cfg, withRunningDriver(job, cfg, driver, () => driver.currentSchema()),
-      'Could not read the current database on the SQL session. Check the connection before trying again.', job.stop.signal, sensitive);
-    if (confirming && job.mysqlSchemaOnSession) return onSession();
-    if (!driver.schemaForConfirmation) throw new Error('The driver cannot verify the current database.');
+    if (!driver.schemaForConfirmation) throw new ConnectionActionError('The driver cannot verify the current database.');
     return catalogRequest(cfg, metadata => driver.schemaForConfirmation!(metadata), job.stop.signal, sensitive).catch(error => {
-      if (!confirming) throw error;
+      if (!confirming || cfg.production !== false || !(error instanceof MySqlSessionUnavailableError)) throw error;
       job.stop.signal.throwIfAborted();
-      // Without a Performance Schema view of the session, later confirmations in this run read it the same way.
+      checkExecutionProfile(cfg);
+      // Never skip a later independent check. A conflicting identity must still stop the run.
       job.mysqlSchemaOnSession = true;
-      return onSession();
+      return databaseAction(cfg, withRunningDriver(job, cfg, driver, () => driver.currentSchema()),
+        'Could not read the current database on the SQL session. Check the connection before trying again.', job.stop.signal, sensitive);
     });
   }
 
@@ -847,17 +875,19 @@ export function activate(ctx: vscode.ExtensionContext) {
   async function approveStatement(job: Execution, cfg: ConnConfig, d: Driver, scope: EditorQueryScope | undefined, sql: string,
     rerun = false, ownerDocument?: vscode.TextDocument, sensitive?: boolean): Promise<StatementApproval | undefined> {
     await conns.assertCurrentSession(cfg, d, scope);
-    const profile = conns.currentProfile(cfg);
+    const profile = checkExecutionProfile(cfg);
     const productionAtStart = cfg.production !== false || profile.production !== false;
     job.stop.signal.throwIfAborted();
     requirePostgresUserStatement(profile, sql);
+    requireMySqlUserStatement(profile, sql);
     const recovery = mysqlRecoveryStatement(sql, cfg.engine);
-    const inspection = cfg.engine !== 'postgres' && readsOnly(sql, cfg.engine);
+    const requiresReview = requiresProductionConfirmation(sql, cfg.engine);
+    const inspection = cfg.engine !== 'postgres' && !requiresReview;
     const risk = highRiskReason(sql, cfg.engine);
-    const needsConfirmation = profile.production ? requiresProductionConfirmation(sql, cfg.engine) : !!risk || rerun && !readsOnly(sql, cfg.engine);
+    const needsConfirmation = profile.production ? requiresReview : !!risk || rerun && !readsOnly(sql, cfg.engine);
     let previous: ReturnType<typeof pendingPartialWrite>;
     let partialCheckFailed = false;
-    if (!recovery && (!inspection || needsConfirmation || transactionRollbackNotice(d))) {
+    if (!recovery && (!inspection || transactionRollbackNotice(d))) {
       try { previous = pendingPartialWrite(profile); }
       catch (error) {
         if (!inspection) throw error;
@@ -866,6 +896,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
     if (!recovery && !(inspection && (previous || partialCheckFailed)) && !await approveAfterRollback(d)) return;
     await conns.assertCurrentSession(cfg, d, scope);
+    checkExecutionProfile(cfg);
     if (!recovery && !inspection && previous && !await reviewPartialWrite(profile, previous)) return;
     await checkBoundAffinity(job, profile, d, scope, sql);
     if (!needsConfirmation) return { profile, productionAtStart };
@@ -873,13 +904,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     // A query before SET TRANSACTION can establish a snapshot. An aborted transaction only accepts recovery commands.
     const control = cfg.engine === 'postgres' ? isTransactionControl(sql, cfg.engine) : recovery === 'rollback';
     const readTarget = async (first = false) => {
-      const profile = conns.currentProfile(cfg);
+      const profile = checkExecutionProfile(cfg);
       requirePostgresUserStatement(profile, sql);
       if (control) {
         const database = hasPostgresSessionAffinity(profile) ? postgresSessions.get(d)?.database : undefined;
         const owner = !scope && transactionOwnerText(d, ownerDocument);
         return { profile, database, identity: JSON.stringify({ affinity: hasPostgresSessionAffinity(profile), database }),
-          label: targetLabel(profile, undefined, 'transaction', database, {}) + (owner ? `\n${owner}` : '') };
+          label: targetLabel(profile, undefined, 'transaction', database, d.mysqlAccount ?? {}) + (owner ? `\n${owner}` : '') };
       }
       if (cfg.engine === 'postgres') {
         const status = await readTransactionStatus(job, cfg, d, sensitive);
@@ -893,7 +924,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         // In repeatable read or serializable, a probe query would fix the snapshot before the user's LOCK or SET LOCAL; SHOW does not.
         if (status === 'active' && !await databaseAction(cfg, withRunningDriver(job, cfg, d, () => currentCatalogSnapshot(d)),
           targetCheckFailure, job.stop.signal, sensitive)) {
-          const current = conns.currentProfile(cfg);
+          const current = checkExecutionProfile(cfg);
           const database = hasPostgresSessionAffinity(current) ? postgresSessions.get(d)?.database : undefined;
           const owner = !scope && transactionOwnerText(d, ownerDocument);
           return { profile: current, database, identity: JSON.stringify({ affinity: hasPostgresSessionAffinity(current), database }),
@@ -905,36 +936,38 @@ export function activate(ctx: vscode.ExtensionContext) {
         const pinned = affine || status === 'active';
         await rememberSchema(cfg, scope, target.schema, false);
         const lookupOrder = target.lookupOrder.map(name => displayName(d.quoteId(name))).join(', ');
-        const current = conns.currentProfile(cfg);
+        const current = checkExecutionProfile(cfg);
         requirePostgresUserStatement(current, sql);
         const database = pinned ? target.database : undefined;
         const owner = status === 'active' && !scope ? `\n${transactionOwnerText(d, ownerDocument)}` : '';
         return { profile: current, database, identity: JSON.stringify({ ...target, backend: pinned ? target.backend : undefined, affinity: hasPostgresSessionAffinity(current) }),
           label: targetLabel(current, target.schema, 'statement', database, target) + '\nSearch path · ' + lookupOrder + owner };
       }
-      // The recheck reads where the confirmed read did, so it never starts an undisclosed read on the SQL session.
+      // Disclosure covers this statement (including its refresh probe), not later statements in a batch.
+      if (first && !rerun) job.mysqlSchemaOnSession = false;
       const schema = await effectiveSchema(job, cfg, d, sensitive, first || job.mysqlSchemaOnSession);
       await rememberSchema(cfg, scope, schema);
-      const current = conns.currentProfile(cfg);
+      const current = checkExecutionProfile(cfg);
       const owner = !scope && (transactionEnd(sql, cfg.engine) || sharedTransactionOwners.has(d))
         ? `\n${transactionOwnerText(d, ownerDocument)}` : '';
-      return { profile: current, identity: schema, label: targetLabel(current, schema, 'statement', undefined, {}) + owner, onSession: job.mysqlSchemaOnSession };
+      return { profile: current, identity: schema, label: targetLabel(current, schema, 'statement', undefined, d.mysqlAccount ?? {}) + owner, onSession: job.mysqlSchemaOnSession };
     };
     const { label, database, identity, profile: approved, onSession } = await readTarget(true).catch(error => {
       if (error instanceof PostgresEncodingError) throw new PostgresEncodingError(encodingPreflightFailure);
       throw error;
     });
+    checkExecutionProfile(cfg);
     const question = approved.production ? 'Run this statement on production?' : rerun ? 'Rerun this statement? It can change data.' : 'Run this statement?';
     const implicitCommit = approved.production && mayImplicitlyCommit(sql, cfg.engine);
-    const inspectionNotice = inspection && (previous ? partialEffectsHistory('dml') : partialCheckFailed ? partialEffectsCheckFailure : '');
-    const detail = (inspectionNotice ? inspectionNotice + '\n\n' : '') + (risk ? risk + '\n\n' : '') + (implicitCommit ? implicitCommitWarning + '\n\n' : '') +
+    const detail = (risk ? risk + '\n\n' : '') + (implicitCommit ? implicitCommitWarning + '\n\n' : '') +
       (sessionSetting ? 'This changes backend session state and can affect subsequent transactions.\n\n' : '') +
       (onSession ? mysqlSchemaOnSessionNotice + '\n\n' : '') + displaySql(sql);
     if (!(await confirm(question + '\n' + label, rerun ? 'Rerun' : 'Run', detail))) return;
     await conns.assertCurrentSession(cfg, d, scope);
+    checkExecutionProfile(cfg);
     return { profile: approved, database, implicitCommit, productionAtStart, verify: async () => {
       const rechecked = await readTarget();
-      if (label !== rechecked.label || identity !== rechecked.identity) throw new Error('The database target changed during confirmation. Review the statement and run it again.');
+      if (label !== rechecked.label || identity !== rechecked.identity) throw new ConnectionActionError('The database target changed during confirmation. Review the statement and run it again.');
     } };
   }
 
@@ -944,6 +977,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     const owned = ownsResultSession(cfg, driver, scope);
     const affinityRequired = postgresAffinityRequired(savedProfile(cfg));
     let t = !owned ? resultSessionEnded
+      : mysqlProductionAccess(cfg) === 'read' ? mysqlReadOnlyMessage
       : !relation || tablePreview?.view ? 'Read only: grid edits require a simple SELECT from one table.'
       : affinityRequired ? `Read only: ${postgresIsolationRequired}`
       : cfg.engine === 'postgres' && !r.postgresTable ? 'Read only: could not verify an ordinary PostgreSQL table on the original session.'
@@ -967,7 +1001,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
     const resultSchema = typeof t === 'string' ? relation?.schema ?? observedSchema : t.schema;
     return {
-      cfg, driver, sql, scope, sessionSchema: observedSchema, resultSchema, tablePreview, source, database, rows: r.rows,
+      cfg, driver, sql, scope, production: cfg.production !== false, sessionSchema: observedSchema, resultSchema, tablePreview, source, database, rows: r.rows,
       retainedBytes: r.retainedBytes ?? 0, target: typeof t === 'string' ? undefined : t,
       grid: {
         id: ++gridIds, title, targetLabel: resultLabel(savedProfile(cfg), resultSchema, source, database), fields: r.fields, rows: r.rows.map(row => row.map(show)),
@@ -1000,6 +1034,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       return;
     }
     if (!operation.cancel) {
+      // KILL QUERY acknowledges a request. The original query might still be waiting
+      // for a response after that acknowledgement or a network interruption.
+      if (driver.mysqlQueryTimeoutMs) operation.cancelDeadline = setTimeout(() => {
+        if (job.operation !== operation || driver.busy === false) return;
+        driver.abort();
+        void vscode.window.showWarningMessage('MySQL did not finish cancelling within 10 seconds. Closed this session. Verify the outcome before retrying.');
+      }, 10_000);
       operation.cancel = driver.cancel(() => conns.fresh(cfg)).then(outcome => {
         if (outcome === 'disconnected') void vscode.window.showWarningMessage(
           'Closed the query’s SQL session. The server may still finish the statement. Check what committed before running it again.');
@@ -1042,6 +1083,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     try {
       return await action();
     } finally {
+      clearTimeout(operation.cancelDeadline);
       job.operation = previous;
       await operation.cancel?.catch(() => {});
     }
@@ -1060,7 +1102,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     };
     verifyInputs();
     const relation = !tablePreview?.view && (tablePreview?.relation ?? editableRelation(sql, cfg.engine));
-    const mysqlRelation = d.pinResultTable && readsOnly(sql, cfg.engine) && relation;
+    const mysqlRelation = mysqlProductionAccess(cfg) !== 'read' && d.pinResultTable && readsOnly(sql, cfg.engine) && relation;
     const schema = mysqlRelation && (mysqlRelation.schema ?? (scope ? sessionSchema(cfg, scope) : conns.defaults.get(cfg.id) ?? cfg.database));
     const table = mysqlRelation && schema ? { schema, table: mysqlRelation.table } : undefined;
     const capturePostgres = d.postgresTableSnapshot && relation
@@ -1112,7 +1154,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       } : undefined;
       const result = await conns.runInSession(cfg, d, scope, async () => {
         job.stop.signal.throwIfAborted();
-        const current = conns.currentProfile(cfg);
+        const current = checkExecutionProfile(cfg);
         requirePostgresUserStatement(current, sql);
         const affinity = checkBoundAffinity(job, current, d, scope, sql);
         if (affinity) await affinity;
@@ -1125,20 +1167,32 @@ export function activate(ctx: vscode.ExtensionContext) {
         if (affinity || approval.verify || capturePostgres) await conns.assertCurrentSession(cfg, d, scope);
         if (job.stopped || scope?.document.isClosed) throw new Error('Stopped before running the statement.');
         verifyInputs();
-        const latest = conns.currentProfile(cfg);
+        const latest = checkExecutionProfile(cfg);
         requirePostgresUserStatement(latest, sql);
-        if (latest.production && !cfg.production && requiresProductionConfirmation(sql, cfg.engine)) {
-          throw new Error('This connection was marked Production during execution. Run again to review the target.');
-        }
-        if (cfg.engine !== 'postgres' && !readsOnly(sql, cfg.engine) && !mysqlRecoveryStatement(sql, cfg.engine)) requirePartialWriteReviewed(latest);
-        const result = await withRunningDriver(job, cfg, d, () =>
-          d.query(sql, undefined, onFetch, maxRows || undefined, true, maxBytes, releaseGuard, () => conns.fresh(cfg, undefined, job.stop.signal))
-            .finally(() => { columnCache = new Map(); }))
+        requireMySqlUserStatement(latest, sql);
+        if (cfg.engine !== 'postgres' && requiresProductionConfirmation(sql, cfg.engine) && !mysqlRecoveryStatement(sql, cfg.engine)) requirePartialWriteReviewed(latest);
+        // Read before dispatch: an ERR packet leaves these status flags as they were.
+        const routine = partialEffectsStatement(sql) && d.inTransaction;
+        const result = await withRunningDriver(job, cfg, d, async () => {
+          // Only time dispatched user SQL. Never consume this budget in a confirmation or let
+          // a late timer cancel the next statement on a shared connection.
+          const deadline = d.mysqlQueryTimeoutMs && setTimeout(() => {
+            if (execution !== job || job.stopped || job.operation?.driver !== d) return;
+            void vscode.window.showWarningMessage('Production MySQL statement timed out. Requesting Stop. Check the outcome before retrying.');
+            void stop()?.catch(() => {});
+          }, d.mysqlQueryTimeoutMs);
+          try {
+            return await d.query(sql, undefined, onFetch, maxRows || undefined, true, maxBytes, releaseGuard, () => conns.fresh(cfg, undefined, job.stop.signal));
+          } finally {
+            clearTimeout(deadline);
+            columnCache = new Map();
+          }
+        })
           .catch(error => {
             if (error instanceof PostgresEncodingError) {
               throw new StatementDispatchError(errText(error), error, { encoding: error.statementCompleted ? 'result-discarded' : 'not-sent' });
             }
-            const notice = recordStatementRollback(d, error);
+            const notice = recordStatementRollback(d, error) ?? (routine ? recordRoutineRollback(d, error) : undefined);
             const timeout = error as { code?: string; errno?: number } | undefined;
             const lockWaitTimeout = cfg.engine !== 'postgres' && (timeout?.code === 'ER_LOCK_WAIT_TIMEOUT' || timeout?.errno === 1205);
             const rollbackNotice = notice ?? (lockWaitTimeout ? 'The lock wait timed out. Earlier uncommitted work may still be pending. Check the transaction before proceeding.' : undefined);
@@ -1159,9 +1213,10 @@ export function activate(ctx: vscode.ExtensionContext) {
               conns.recordUnknownOutcome(cfg, message, scope);
               details.push(message);
             }
-            if (partialEffectsPossible === 'dml' && (approval.productionAtStart || privateHistory(cfg))) {
+            // Routines and compound blocks keep their earlier statements' effects too. PostgreSQL has no review (pendingPartialWrite).
+            if (partialEffectsPossible && cfg.engine !== 'postgres' && (approval.productionAtStart || privateHistory(cfg))) {
               const key = endpointTarget(cfg);
-              const current = { ...partialWrites.get(key), target: targetLabel({ ...cfg, production: true }, sessionSchema(cfg, scope), 'statement', undefined, {}) };
+              const current = { ...partialWrites.get(key), target: targetLabel({ ...cfg, production: true }, sessionSchema(cfg, scope), 'statement', undefined, d.mysqlAccount ?? {}) };
               partialWrites.set(key, current);
               try { partialWriteStore.record(cfg); }
               catch {
@@ -1173,7 +1228,9 @@ export function activate(ctx: vscode.ExtensionContext) {
             if (details.length) throw new StatementDispatchError([...details, errText(error)].join(' · '), error, notices);
             throw error;
           });
-        if (cfg.engine !== 'postgres' && relation && readsOnly(sql, cfg.engine) && !result.warnings && mysqlTimestampProjected(result.raw)) {
+        if (routine) recordRoutineRollback(d);
+        if (cfg.engine !== 'postgres' && mysqlProductionAccess(cfg) !== 'read' && relation && readsOnly(sql, cfg.engine) &&
+            !result.warnings && mysqlTimestampProjected(result.raw)) {
           // Read the offset before releasing this SQL session so the editable rows and their comparison use the same offset.
           result.mysqlTimestampOffset = await withRunningDriver(job, cfg, d, () => readMySqlTimestampOffset(d)).catch(() => undefined);
         }
@@ -1232,6 +1289,9 @@ export function activate(ctx: vscode.ExtensionContext) {
         message += r.warning ? ` · Warning: ${r.warning}${r.warnings > 1 ? ` (and ${r.warnings - 1} more)` : ''}`
           : ` · ${r.warnings} ${r.warnings === 1 ? 'warning' : 'warnings'} · Run SHOW WARNINGS in the same SQL session for details.`;
       }
+      if (r.affected !== undefined && !readsOnly(sql, cfg.engine) && !isTransactionControl(sql, cfg.engine)) {
+        notices = { ...notices, affected: r.affected, changed: r.changed };
+      }
     } catch (e) {
       ok = false;
       message = `Error: ${errText(e)}`;
@@ -1285,6 +1345,9 @@ export function activate(ctx: vscode.ExtensionContext) {
     const text = selected ? selection.text.slice(selection.start, selection.end) : selection.text;
     if (!text.trim()) return void vscode.window.showInformationMessage('Enter SQL to run a query.');
 
+    // Pin the target before waiting for the results panel to finish reporting pending edits.
+    const requested = queryTarget(doc).cfg;
+    const start = requested && { ...requested };
     await withExecution(async job => {
       verifyVersion();
       const key = doc.uri.toString();
@@ -1332,6 +1395,12 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (queryBindings.get(key) !== savedBinding) throw new Error('The saved query target changed. Run the statement again to review it.');
       const { bound, schema, token } = target;
       let { cfg, scope } = target;
+      if (start) {
+        if (!cfg || cfg.id !== start.id || !sameRetainedTarget(start, cfg)) {
+          throw new ConnectionActionError('The query target changed. Run the statement again from the current editor.');
+        }
+        checkExecutionProfile(start, cfg);
+      }
       if (bound && (!cfg || (!scope && !schema))) {
         if (await chooseQueryTarget(job, doc, verifyVersion)) {
           void vscode.window.showInformationMessage(sqlStorage ? 'Query target saved. Run the statement again in the updated document.' :
@@ -1360,6 +1429,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         cfg = await pickConnection();
       }
       if (!cfg) return;
+      cfg = { ...cfg };
       const origin = cfg;
       if (selected && !isCompleteStatementSelection(selection.text, cfg.engine, selection.start, selection.end)) {
         throw new Error('Bracket identifier quoting can change where this statement ends. Select one complete statement and run the selection.');
@@ -1383,7 +1453,9 @@ export function activate(ctx: vscode.ExtensionContext) {
       // Run All must decide the entire batch before opening a session. If the
       // splitter produced a piece after a compound program, dispatching the
       // first piece would partially run a script before refusing the fragment.
-      const compoundUncertain = all.some((statement, index) => uncertainSplit(all, index, cfg.engine));
+      // Only Run All and Run Selection read this. uncertainSplit holds for some statement exactly when it holds for one
+      // whose predecessor is the block opener, so checking adjacent pairs lexes each statement once, not once per later one.
+      const compoundUncertain = !currentOnly && all.some((_, index) => uncertainSplit(all.slice(index, index + 2), 1, cfg.engine));
       if (!currentOnly && !selected && compoundUncertain) {
         throw new Error(`Run All cannot tell where a stored program or compound block ends. Select the complete program and run the selection${cfg.engine === 'postgres' ? '' : ', or wrap the program in DELIMITER'}.`);
       }
@@ -1399,9 +1471,11 @@ export function activate(ctx: vscode.ExtensionContext) {
       const verifyDocument = () => {
         verifyVersion();
         const current = queryTarget(doc);
+        if (current.cfg?.id === origin.id && current.cfg.production !== origin.production) checkExecutionProfile(origin, current.cfg);
         if (bound !== current.bound || scope !== current.scope || current.cfg?.id !== origin.id || !sameRetainedTarget(current.cfg, origin)) {
           throw new Error('The query target changed. Run the statement again from the current editor.');
         }
+        checkExecutionProfile(origin, current.cfg);
       };
       verifyDocument();
 
@@ -1469,9 +1543,9 @@ export function activate(ctx: vscode.ExtensionContext) {
       }
       if (!ran) return;
       for (const set of sets) ensureOwnedResult(set);
-      live = sets;
+      live = sets.filter(canRetainResult);
       dirty = false;
-      await results.show(sets.map(s => s.grid));
+      await results.show(live.map(s => s.grid));
     });
   }
 
@@ -1483,12 +1557,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     const original = live[index];
     try {
       await withExecution(async job => {
-        if (!original) return;
+        if (!original || !live.includes(original)) return;
         const { cfg, driver, scope, tablePreview, grid } = original;
+        checkExecutionProfile(cfg);
         if (hasEdits && !(await confirm('Discard the unapplied edits in this result?', 'Discard'))) return;
         await checkSessionLoss(cfg, scope);
         await conns.assertCurrentSession(cfg, driver, scope);
-        const profile = conns.currentProfile(cfg);
+        const profile = checkExecutionProfile(cfg);
         if (postgresAffinityRequired(profile) && requiresProductionConfirmation(original.sql, cfg.engine) && !canRollbackPostgresSession(original.sql)) {
           throw new GridReviewError(postgresIsolationRequired);
         }
@@ -1496,32 +1571,25 @@ export function activate(ctx: vscode.ExtensionContext) {
         // A schema probe would fix a repeatable-read snapshot before the confirmation, which shows the transaction instead.
         const probe = !postgresAffinityRequired(profile) && (cfg.engine !== 'postgres' || await readTransactionStatus(job, cfg, driver) !== 'active' ||
           await withRunningDriver(job, cfg, driver, () => currentCatalogSnapshot(driver)));
-        // Only a rerun that will be confirmed may read the MySQL database on the SQL session; its confirmation says so.
-        // shortcut: when that read finds another schema, the refusal below discloses nothing; pass the expected schema
-        // into approveStatement if users need to know their diagnostics were replaced in that case.
-        const confirmed = profile.production ? requiresProductionConfirmation(original.sql, cfg.engine) : !readsOnly(original.sql, cfg.engine);
-        if (!tablePreview && probe && original.sessionSchema !== await effectiveSchema(job, cfg, driver, undefined, confirmed)) {
+        const developmentRerun = profile.production === false && !readsOnly(original.sql, cfg.engine);
+        if (!tablePreview && probe && original.sessionSchema !== await effectiveSchema(job, cfg, driver, undefined, developmentRerun)) {
           throw new GridReviewError('The query session changed schemas. Run the query from its editor to choose the target again.');
         }
         await limitUpdate;
         const rowLimit = limit(scope?.document);
         const sql = tablePreview ? previewSql(tablePreview, rowLimit) : original.sql;
         const approved = await approveStatement(job, cfg, driver, scope, sql, true, undefined, original.historySensitive);
-        if (!approved || job.stopped) return;
+        if (!approved || job.stopped || !live.includes(original)) return;
         if (setsSession(sql, cfg.engine) || !readsOnly(sql, cfg.engine)) {
           for (let i = 0; i < live.length; i++) {
-            if (i !== index && live[i].driver === driver && live[i].target) {
+            if (live[i] !== original && live[i].driver === driver && live[i].target) {
               finishGrid(i, live[i], 'The session may have changed. Run this query again before editing.');
             }
           }
         }
-        const { set } = await runStatement(job, approved, driver, sql, grid.title, scope, rowLimit, availableResultBytes(index), tablePreview,
+        const { set } = await runStatement(job, approved, driver, sql, grid.title, scope, rowLimit, availableResultBytes(live.indexOf(original)), tablePreview,
           undefined, original.historySensitive);
-        if (set) {
-          ensureOwnedResult(set);
-          live[index] = set;
-          results.replace(index, set.grid);
-        }
+        if (set) replaceResult(original, set);
       });
     } catch (error) {
       failGrid(original, error);
@@ -1601,10 +1669,27 @@ export function activate(ctx: vscode.ExtensionContext) {
   }
 
   function finishGrid(index: number, s: Live, reason: string, preserveDrafts = false) {
+    if (live[index] !== s) return;
+    // Apply can finish between a profile publication in another window and our next poll.
+    if (!canRetainResult(s)) {
+      removeResults(set => set.cfg.id === s.cfg.id && set.production && sameRetainedTarget(set.cfg, s.cfg));
+      return;
+    }
     const grid = { ...s.grid, id: ++gridIds, readOnly: reason, frozen: preserveDrafts };
     live[index] = { ...s, target: undefined, grid };
     if (preserveDrafts) results.freeze(index, grid);
     else results.replace(index, grid);
+    return live[index];
+  }
+
+  function replaceResult(original: Live, set: Live) {
+    // A connection edit can retire the original while a refresh or Apply is in flight.
+    discardStaleResults();
+    const index = live.indexOf(original);
+    if (index < 0 || !canRetainResult(set)) return;
+    ensureOwnedResult(set);
+    live[index] = set;
+    results.replace(index, set.grid);
   }
 
   function ensureOwnedResult(set: Live) {
@@ -1655,6 +1740,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     let historySensitive = !!s.historySensitive || target.columns.some(containsCredentialSql);
     privateGrid(s);
     try {
+      checkExecutionProfile(cfg);
       await checkSessionLoss(cfg, scope);
       await conns.assertCurrentSession(cfg, driver, scope);
       const edits = buildEdits(target, s.rows, changes, driver.quoteId.bind(driver), driver.ph.bind(driver));
@@ -1663,13 +1749,16 @@ export function activate(ctx: vscode.ExtensionContext) {
         containsCredentialSql(edit.sql) || edit.params.some(value => typeof value === 'string' && containsCredentialSql(value)));
       if (!await approveAfterRollback(driver) || job.stopped) return;
       await conns.assertCurrentSession(cfg, driver, scope);
-      const profile = conns.currentProfile(cfg);
+      const profile = checkExecutionProfile(cfg);
+      if (mysqlProductionAccess(profile) === 'read') throw new GridReviewError(mysqlReadOnlyMessage);
       if (!await reviewPartialWrite(profile) || job.stopped) return;
       privateGrid(s, profile);
       if (postgresAffinityRequired(profile)) throw new GridReviewError(postgresIsolationRequired);
       if (profile.production && edits.length > productionGridLimit) {
         throw new GridReviewError(`Production grid Apply can review at most ${productionGridLimit} changes. Reduce this batch before applying it.`);
       }
+      const verifyMySql = profile.production && cfg.engine !== 'postgres';
+      const mysqlSchema = verifyMySql ? await effectiveSchema(job, cfg, driver) : undefined;
       const { status, postgresTarget } = await withRunningDriver(job, cfg, driver, () => inspectGridApply(driver, async bounded => {
         const status = await bounded.transactionStatus();
         if (status === 'failed') throw new GridReviewError('The SQL transaction has failed. Roll it back before applying grid edits.');
@@ -1679,7 +1768,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       }));
       const database = postgresTarget?.database;
       if (s.database && database !== s.database) throw new GridReviewError('The PostgreSQL database changed since this result was read. Run the query again before editing.');
-      const label = targetLabel(profile, target.schema, 'result', database, postgresTarget || {});
+      const label = targetLabel(profile, target.schema, 'result', database, postgresTarget ?? driver.mysqlAccount ?? {});
       const table = displayName(`${driver.quoteId(target.schema)}.${driver.quoteId(target.table)}`);
       const preview = edits.slice(0, productionGridLimit).map(e =>
         `${e.sql}\n   ${JSON.stringify(e.params.map(value => profile.production && Buffer.isBuffer(value) ? '0x' + value.toString('hex') : show(value)))}`).join('\n');
@@ -1689,24 +1778,26 @@ export function activate(ctx: vscode.ExtensionContext) {
       const detail = disposition + owner + '\n\n' +
         (profile.production ? 'The count covers direct edits. Database rules and foreign-key actions can affect other rows.\n\n' : '') +
         displaySql(preview + more);
+      checkExecutionProfile(cfg);
       if (!(await confirm(`Apply ${edits.length} change(s) to ${table}?\n${label}`, 'Apply', detail)) || job.stopped) return;
       await conns.assertCurrentSession(cfg, driver, scope);
-      const approved = conns.currentProfile(cfg);
+      const approved = checkExecutionProfile(cfg);
       privateGrid(s, approved);
       if (postgresAffinityRequired(approved)) throw new GridReviewError(postgresIsolationRequired);
-      if (label !== targetLabel(approved, target.schema, 'result', database, postgresTarget || {})) throw new GridReviewError('The saved connection changed. Review the grid target and apply again.');
+      if (label !== targetLabel(approved, target.schema, 'result', database, postgresTarget ?? driver.mysqlAccount ?? {})) throw new GridReviewError('The saved connection changed. Review the grid target and apply again.');
       const t0 = performance.now();
       try {
         const state = await conns.runInSession(cfg, driver, scope, async () => {
           const verify = () => {
-            const current = conns.currentProfile(cfg);
+            const current = checkExecutionProfile(cfg);
             privateGrid(s, current);
+            if (mysqlProductionAccess(current) === 'read') throw new GridReviewError(mysqlReadOnlyMessage);
             if (postgresAffinityRequired(current)) throw new GridReviewError(postgresIsolationRequired);
-            if (approved.production !== current.production) {
-              throw new GridReviewError('The Production setting changed. Review the grid target and apply again.');
-            }
             requirePartialWriteReviewed(current);
           };
+          if (verifyMySql && mysqlSchema !== await effectiveSchema(job, cfg, driver)) {
+            throw new GridReviewError('The MySQL database target changed during confirmation. Review the grid target and apply again.');
+          }
           verify();
           return withRunningDriver(job, cfg, driver, () => applyEdits(driver, edits, () => !!job.stopped, target, mysqlGridProofRequired(approved), verify, async (bounded, initialStatus) => {
             if (initialStatus !== status) throw new GridReviewError('The SQL transaction changed during confirmation. Review whether the grid edits will commit or remain pending, then apply again.');
@@ -1721,7 +1812,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         });
         const message = state === 'pending' ? 'applied in the open transaction' : 'committed';
         results.addOutput(edits.map(e => e.sql).join(';\n'), `${edits.length} change(s) ${message}`, performance.now() - t0, true, undefined,
-          historySensitive, { gridState: state }, privateGrid(s, approved));
+          historySensitive, { gridState: state, affected: edits.length }, privateGrid(s, approved));
       } catch (e) {
         if (e instanceof UserTransactionRolledBackError) {
           finishGrid(index, s, e.possible ? 'The server may have rolled back the open transaction. Check the transaction and refresh the result.'
@@ -1734,37 +1825,42 @@ export function activate(ctx: vscode.ExtensionContext) {
           { outcomeUnknown: e instanceof CommitOutcomeUnknownError }, privateGrid(s, approved));
         throw e;
       }
-      finishGrid(index, s, 'Changes applied. Refresh to edit this result again.');
+      const finished = finishGrid(index, s, 'Changes applied. Refresh to edit this result again.');
       // Only Select Rows generates a trusted, fully qualified table query that can be replayed automatically.
-      if (s.tablePreview && savedTarget(cfg) && !job.stopped && !scope?.document.isClosed) {
+      if (finished && s.tablePreview && savedTarget(cfg) && !job.stopped && !scope?.document.isClosed) {
         await conns.assertCurrentSession(cfg, driver, scope);
         if (job.stopped) return;
-        const current = conns.currentProfile(cfg);
+        const current = checkExecutionProfile(cfg);
         const rowLimit = limit(scope?.document);
         const replay = previewSql(s.tablePreview, rowLimit);
         if (current.production && requiresProductionConfirmation(replay, cfg.engine)) return;
         const { set } = await runStatement(job, { profile: current }, driver, replay, s.grid.title, scope,
           rowLimit, availableResultBytes(index), s.tablePreview, undefined, s.historySensitive);
-        if (set) {
-          ensureOwnedResult(set);
-          live[index] = set;
-          results.replace(index, set.grid);
-        }
+        if (set) replaceResult(finished, set);
       }
     } catch (e) {
       failGrid(s, e, historySensitive);
     }
   }
 
-  async function exportCsv(index: number) {
-    const set = live[index];
-    if (!set) return;
-    const count = `${set.rows.length} ${set.rows.length === 1 ? 'row' : 'rows'}`;
-    if (set.grid.truncation && !(await confirm(`Export only the ${count} in this result?`, 'Export',
-      `${set.grid.truncation}. The file will contain only the ${count} in this result, not every row the query returned. ` +
+  function exportDetails(id: number) {
+    discardStaleResults();
+    const set = live.find(s => s.grid.id === id);
+    if (set) return { count: `${set.rows.length} ${set.rows.length === 1 ? 'row' : 'rows'}`, truncation: set.grid.truncation };
+  }
+  async function exportCsv(id: number) {
+    // Do not retain a reference to rows, query text or drafts across a modal dialog.
+    const details = exportDetails(id);
+    if (!details) return;
+    const { count, truncation } = details;
+    if (truncation && !(await confirm(`Export only the ${count} in this result?`, 'Export',
+      `${truncation}. The file will contain only the ${count} in this result, not every row the query returned. ` +
       'To export more rows, run the query again with a higher Result limit, or export the rows in parts with SQL LIMIT and OFFSET.'))) return;
+    if (truncation && !exportDetails(id)) return;
     const uri = await vscode.window.showSaveDialog({ filters: { CSV: ['csv'] }, saveLabel: 'Export' });
-    if (uri && live.includes(set)) await vscode.workspace.fs.writeFile(uri, Buffer.from(toCsv([set.grid.fields, ...set.rows])));
+    discardStaleResults();
+    const set = live.find(s => s.grid.id === id);
+    if (uri && set) await vscode.workspace.fs.writeFile(uri, Buffer.from(toCsv([set.grid.fields, ...set.rows])));
   }
 
   const clearResults = () => withExecution(async job => {
@@ -1777,12 +1873,12 @@ export function activate(ctx: vscode.ExtensionContext) {
 
   results.onMessage = m => {
     // By id, not position: a click that raced a new run finds nothing (-1) instead of another result's rows.
-    const index = live.findIndex(s => s.grid.id === m?.id);
-    if (m?.type === 'dirty') dirty = !!m.value;
+    const index = () => live.findIndex(s => s.grid.id === m?.id);
+    if (m?.type === 'dirty') dirty = live.length > 0 && !!m.value;
     else if (m?.type === 'clearResults') return clearResults().catch(fail);
-    else if (m?.type === 'apply') return withExecution(job => apply(job, index, m.changes)).catch(fail);
-    else if (m?.type === 'refresh') return refreshResult(index, m.dirty === true).catch(fail);
-    else if (m?.type === 'export') return exportCsv(index).catch(fail);
+    else if (m?.type === 'apply') return withExecution(job => apply(job, index(), m.changes)).catch(fail);
+    else if (m?.type === 'refresh') return refreshResult(index(), m.dirty === true).catch(fail);
+    else if (m?.type === 'export') return exportCsv(m.id).catch(fail);
   };
 
   const objectTitles = { indexes: 'Index', foreignKeys: 'Foreign Key', triggers: 'Trigger' };
@@ -1838,16 +1934,12 @@ export function activate(ctx: vscode.ExtensionContext) {
     deleteConnection: async (n?: Node) => {
       const list = conns.list();
       const cfg = n?.kind === 'connection' ? list.find(c => c.id === n.cfg.id) : list.length === 1 ? list[0] : undefined;
-      const detail = 'This removes the saved profile and closes its SQL sessions across all open query tabs and VS Code windows. Uncommitted work in those sessions will be rolled back. Unapplied grid edits for this connection are discarded.';
+      const detail = 'This removes the profile and all its known saved passwords from this extension’s SecretStorage. Deleted passwords cannot be recovered even if the profile is restored. ' +
+        'It closes this connection’s SQL sessions across all open query tabs and VS Code windows. Uncommitted work is rolled back. Unapplied grid edits and production results are discarded.';
       if (cfg && await confirm(`Delete the connection "${displayName(cfg.name)}"?`, 'Delete', detail)) {
         await conns.remove(cfg);
         navView.forgetConnection(cfg.id);
-        for (let index = 0; index < live.length; index++) {
-          const set = live[index];
-          if (set.cfg.id === cfg.id && (set.target || set.grid.frozen)) {
-            finishGrid(index, set, 'The connection was deleted. Run the query again before editing.');
-          }
-        }
+        retireResults(cfg.id, 'The connection was deleted. Run the query again before editing.');
         await recordUsed(usedProfiles, cfg.id, false);
       }
     },
@@ -1860,15 +1952,11 @@ export function activate(ctx: vscode.ExtensionContext) {
       const confirmClose = conns.hasSqlSessions(cfg.id) || hasGridEdits;
       if (confirmClose &&
           !(await confirm(`Disconnect "${displayName(cfg.name)}"?`, 'Disconnect',
-            'This closes its SQL sessions across all query tabs in this window and rolls back uncommitted work. Unapplied grid edits for this connection are discarded.'))) return;
+            'This closes its SQL sessions across all query tabs in this window and rolls back uncommitted work. Unapplied grid edits for this connection are discarded and production results are cleared.'))) return;
       if (job.stopped) return;
       navView.forgetConnection(cfg.id);
       await conns.disconnectExplicitly(cfg.id);
-      for (const [index, set] of live.entries()) {
-        if (set.cfg.id === cfg.id && (set.target || set.grid.frozen)) {
-          finishGrid(index, set, 'The SQL session was disconnected. Run the query again before editing.');
-        }
-      }
+      retireResults(cfg.id, 'The SQL session was disconnected. Run the query again before editing.');
       if (confirmClose) await recordUsed(usedProfiles, cfg.id, false);
     }),
     refresh: () => { columnCache = new Map(); navView.refresh(); },
@@ -1921,10 +2009,12 @@ export function activate(ctx: vscode.ExtensionContext) {
     },
     selectRows: async (n: Node & { kind: 'table' }) => {
       // The query tab has its own session, so the active connection that plain SQL files run on stays as it was.
+      const start = { ...conns.currentProfile(n.cfg) };
       const sql = await catalogRequest(n.cfg, async d => selectFrom(n.schema, n.table, [], d.quoteId.bind(d)));
       const doc = await openQuery(n.cfg, n.schema, { statement: sql, relation: { schema: n.schema, table: n.table }, view: n.view });
       const text = doc.getText();
       const initial = doc.eol === vscode.EndOfLine.CRLF ? sql.replace(/\n/g, '\r\n') : sql;
+      checkExecutionProfile(start);
       if (text.startsWith(initial + ';')) await runText(false, doc, { text, version: doc.version, start: 0, end: initial.length, cursor: 0 });
     },
     copyName: (n: Node & { kind: 'schema' | 'table' }) => {

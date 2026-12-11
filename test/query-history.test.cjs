@@ -29,6 +29,7 @@ class Element {
   replaceChildren(...children) { this.children = []; this.append(...children); }
   remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); }
   replaceWith(node) { this.parent.children[this.parent.children.indexOf(this)] = node; node.parent = this.parent; }
+  focus() {}
   scrollIntoView() {}
   scrollTo() {}
   setAttribute(name, value) { this[name] = value; }
@@ -69,7 +70,8 @@ function resultsView() {
     return nodes.get(id);
   };
   const applyMessages = [];
-  let activeElement, receive, hostMessage, latest, latestBusy;
+  const origin = 'vscode-webview://results';
+  let activeElement, receive, hostMessage, latest, latestBusy, visibilityChanged, hidden = false, visible = false;
   runInNewContext(readFileSync(join(__dirname, '../media/grid.js'), 'utf8'), {
     acquireVsCodeApi: () => ({ postMessage(message) {
       if (message?.type === 'busyAck') hostMessage?.(message);
@@ -86,25 +88,79 @@ function resultsView() {
       },
     },
     getSelection: () => ({ selectAllChildren() {} }),
-    window: { addEventListener: (_type, listener) => { receive = listener; } },
+    window: { origin, addEventListener: (_type, listener) => { receive = listener; } },
     ResizeObserver: class { observe() {} },
   });
   const view = new ResultsView('/media');
   const mount = () => view.resolveWebviewView({
-    visible: false, onDidDispose() {}, onDidChangeVisibility() {},
+    get visible() { return visible; }, show() { visible = true; },
+    onDidDispose() {}, onDidChangeVisibility(listener) { visibilityChanged = listener; },
     webview: {
       cspSource: 'test', asWebviewUri: path => path,
       onDidReceiveMessage(listener) { hostMessage = listener; },
-      postMessage(data) { latest = data; if (data.type === 'busy') latestBusy = data.busy; receive({ data }); },
+      postMessage(data) { latest = data; if (data.type === 'busy') latestBusy = data.busy; if (!hidden) receive({ data: structuredClone(data), origin }); },
     },
   });
   mount();
   return {
-    view, mount, log: node('output-log'), grid: node('app'), actions: node('result-actions'), applyMessages,
+    view, mount, log: node('output-log'), grid: node('app'), actions: node('result-actions'), target: node('result-target'), applyMessages,
+    forge: data => receive({ data, origin: 'https://other.example' }),
+    hide() { hidden = true; visible = false; },
+    async reveal() { hidden = false; await view.setQueryEditorVisible(true); visibilityChanged(); },
     snapshot() { hostMessage({ type: 'ready' }); return latest.entries; },
     busySnapshot() { hostMessage({ type: 'ready' }); return latestBusy; },
   };
 }
+
+test('retiring production tabs clears rows and drafts while preserving other edits by tab ID', async () => {
+  const { view, grid, actions, target, mount, snapshot, applyMessages } = resultsView();
+  const result = (id, text) => ({ id, title: text, fields: ['value'], rows: [[text]], roCols: [false], targetLabel: text });
+  await view.show([result(1, 'private'), result(2, 'keep')]);
+  const button = label => actions.querySelectorAll('button').find(node => node.ariaLabel === label);
+  const edit = value => {
+    const table = grid.querySelector('table'), td = table.querySelector('tbody td');
+    table.onmousedown({ target: td, detail: 1 });
+    table.onkeydown({ key: 'F2', target: table, preventDefault() {} });
+    td.textContent = value;
+    td.oninput();
+    return td;
+  };
+  edit('private draft').blur();
+  grid.querySelector('.tabs').children[1].onclick();
+  edit('draft to keep');
+  view.remove(new Set([1]));
+  assert.equal(grid.querySelector('.tabs'), undefined);
+  assert.equal(grid.querySelector('tbody td').textContent, 'draft to keep');
+  assert.equal(target.textContent, 'keep');
+  button('Apply').onclick();
+  assert.deepEqual(applyMessages, [{ type: 'apply', id: 2, changes: { updates: { 0: { 0: 'draft to keep' } }, inserts: [], deletes: [] } }]);
+  view.remove(new Set([2]));
+  assert.equal(grid.querySelector('table'), undefined);
+  assert.equal(target.textContent, '');
+  assert.equal(actions.childElementCount, 0);
+  mount();
+  snapshot();
+  assert.equal(grid.querySelector('table'), undefined);
+  assert.deepEqual(view.sets, []);
+});
+
+test('hidden or recreated panels reconcile retired results before reuse', async () => {
+  const { view, grid, actions, target, hide, reveal, mount, snapshot } = resultsView();
+  const set = { id: 1, title: 'private', fields: ['value'], rows: [['private']], roCols: [false], targetLabel: 'private' };
+  await view.show([set]);
+  hide();
+  view.remove(new Set([1]));
+  await reveal();
+  assert.equal(grid.querySelector('table'), undefined);
+  assert.equal(target.textContent, '');
+  assert.equal(actions.childElementCount, 0);
+  await view.show([set]);
+  view.beforeRestore = () => view.remove(new Set([1]));
+  mount();
+  snapshot();
+  assert.equal(grid.querySelector('table'), undefined);
+  assert.deepEqual(view.sets, []);
+});
 
 test('history and its mounted view evict old entries by count and UTF-8 bytes', () => {
   const { view, log, snapshot } = resultsView();
@@ -269,6 +325,27 @@ test('production history keeps transaction outcomes while SQL values and server 
   } finally { delete globalThis.productionSqlTestSetting; }
 });
 
+test('redacted production history shows only safe protocol row counts, including zero', () => {
+  const { view, log, snapshot } = resultsView();
+  const record = (notices, ok = true) => view.addOutput("UPDATE t SET value = 'private'", 'private 123 changed', 0, ok,
+    undefined, false, notices, true);
+  record({ affected: 2, changed: 0, warningCount: 1, command: 'private' });
+  record({ affected: 0 });
+  record({ affected: 1, changed: 1, gridState: 'pending' });
+  record({ affected: 'private', warningCount: 'private' });
+  record({ affected: 1, changed: 'private' });
+  record({ affected: -1 });
+  record({ affected: Number.MAX_SAFE_INTEGER + 1 });
+  record({ affected: 1 }, false);
+  const entries = snapshot();
+  assert.match(entries[0].message, /2 row\(s\) matched, 0 changed.*Server warnings: 1/);
+  assert.match(entries[1].message, /0 row\(s\) affected/);
+  assert.match(entries[2].message, /1 row\(s\) matched, 1 changed.*pending in the open transaction/);
+  for (const entry of entries.slice(3)) assert.doesNotMatch(entry.message, /affected|matched|changed/);
+  assert.doesNotMatch(JSON.stringify(entries), /private/);
+  assert.ok(log.children.every(entry => !entry.title.includes('private')));
+});
+
 test('redacted production history retains partial effects from failed direct writes', () => {
   const { view, snapshot } = resultsView();
   view.addOutput("UPDATE orders SET name = 'sample name'", 'Server rejected sample name', 0, false, undefined, false,
@@ -308,6 +385,16 @@ test('invisible characters are visible in results and history without changing e
   assert.equal(td.textContent, raw);
   view.addOutput(`SELECT '${raw}'`, raw, 0, true);
   assert.equal(snapshot()[0].message, visible);
+});
+
+test('the result grid ignores messages from frames other than its webview host', async () => {
+  const { view, target, forge } = resultsView();
+  const set = { id: 1, title: 'Results', fields: ['id'], rows: [['17']], roCols: [false], targetLabel: 'production' };
+  await view.show([set]);
+  forge({ type: 'target', id: 1, label: 'dev-sandbox' });
+  assert.equal(target.textContent, 'production');
+  view.updateTarget(set, 'production (reconnected)');
+  assert.equal(target.textContent, 'production (reconnected)');
 });
 
 test('result busy state is retained for a later webview mount and released', () => {

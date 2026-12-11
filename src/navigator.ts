@@ -1,15 +1,16 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { open, queryCommand, schemas, tables, columns, capMySqlLockWait } from './drivers.ts';
 import type { ConnConfig, Driver, Column, ObjectDetail, TableObjectKind } from './drivers.ts';
 import { triggerSqlPreview } from './sql.ts';
-import { credentialTarget, displayLabel, displayName, displaySql, effectiveSsl, endpointTarget, postgresIsolationApproval, hasPostgresSessionAffinity, hasMySqlCancellationRoute, mysqlCancellationApproval, hasMySqlCancellationChoice, mysqlCloseOnStopChoice, localEndpoint, postgresAffinityRequired, requireBoundPostgresSchema,
-  requireApprovedTransport, sameRetainedTarget, sameTarget } from './operation-target.ts';
+import { credentialTarget, displayLabel, displayName, displaySql, effectiveSsl, endpointTarget, postgresIsolationApproval, hasPostgresSessionAffinity, hasMySqlCancellationRoute, mysqlCancellationApproval, hasMySqlCancellationChoice, mysqlCloseOnStopChoice, postgresAffinityRequired, requireBoundPostgresSchema,
+  mysqlProductionAccess, mysqlWriteApproval, productionSocketOwner, requireApprovedTransport, sameRetainedTarget, sameTarget, socketOwnerApproval, trustedSocketOwner } from './operation-target.ts';
 import { ProfileStore, profileConflict, profilePublicationUncertain } from './profile-store.ts';
 import { readCa } from './private-ca.ts';
 import { unverifiedStorageUri } from './private-file.ts';
-import { SecretCleanupStore } from './secret-cleanup-store.ts';
-import { ConnectionActionError } from './connection-error.ts';
+import { credentialKey, legacyPasswordKey, passwordKeys, SecretCleanupStore, type Retirement } from './secret-cleanup-store.ts';
+import { ConnectionActionError, MySqlSessionMismatchError } from './connection-error.ts';
 
 // VS Code turns [label](command:…) in notification text into a link that runs the command, so server text must not form one.
 // A server error can run to megabytes. Keep its start and its end, where callers append what to do next.
@@ -33,6 +34,7 @@ export type QueryScope = {
   sessionSchema?: { name: string | undefined };
 };
 type Reachability = 'reachable' | 'failed';
+const incompleteRemoval = 'SQL Workbench could not verify removal of all previous passwords from SecretStorage. Revoke or rotate the affected database passwords. Reload the VS Code window to retry cleanup.';
 type UnknownOutcome = { message: string };
 class ProfileTargetChangedError extends ConnectionActionError {
   constructor() { super('The saved connection has changed. Refresh Schemas or run the query again.'); }
@@ -62,6 +64,7 @@ export const lockWaitSeconds = () => {
   const seconds = vscode.workspace.getConfiguration('dbClient').get<number>('lockWaitTimeout', 10);
   return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : 10;
 };
+const productionTimeout = () => vscode.workspace.getConfiguration('dbClient').get<number>('mysqlProductionTimeoutSeconds', 30);
 
 /** Saved connections, their passwords (SecretStorage) and their open sessions. */
 // VS Code's experimental system certificates add every OS root to a TLS connection that passes no `ca` of its own.
@@ -97,6 +100,8 @@ export class Connections {
   private profilePoll: ReturnType<typeof setInterval>;
   private disposing?: Promise<void>;
   readonly onChange = this.changed.event;
+  /** Results can outlive their SQL sessions, including after a network failure or closing a query tab. */
+  retainedResultProfiles: () => ConnConfig[] = () => [];
   /** Current default schema per connection id. */
   readonly defaults = new Map<string, string | undefined>();
   /** Per connection, bumped whenever its session ends, so the tree shows it collapsed instead of reconnecting. */
@@ -108,7 +113,9 @@ export class Connections {
     this.profiles = new ProfileStore(storage.fsPath, unverifiedNamespace);
     this.secretsCleanup = new SecretCleanupStore(storage.fsPath, unverifiedNamespace);
     void this.pruneLegacyProfiles();
-    void this.retrySecretCleanup();
+    void this.retrySecretCleanup().then(failed => {
+      if (failed) void vscode.window.showWarningMessage(incompleteRemoval);
+    });
     this.profilePoll = setInterval(() => this.reconcileProfiles(), 1_000).unref();
   }
 
@@ -427,9 +434,13 @@ export class Connections {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new ConnectionActionError('The catalog request timed out. Refresh Schemas and try again.')), 8_000);
     const signal = cancel ? AbortSignal.any([cancel, timeout.signal]) : timeout.signal;
+    // The caller stops waiting at once, but superseded work gets a second to finish so that rapid selection reuses this
+    // connection instead of opening and dropping one per row. Work still running then is stopped as before.
+    const supersede = () => setTimeout(() => timeout.abort(cancel!.reason), 1_000);
+    cancel?.addEventListener('abort', supersede, { once: true });
     const task = queue.tail.then(async () => {
       signal.throwIfAborted();
-      const opening = this.metadata(cfg, signal);
+      const opening = this.metadata(cfg, timeout.signal);
       const session = this.metadataSessions.get(cfg.id);
       const driver = await opening;
       signal.throwIfAborted();
@@ -456,13 +467,13 @@ export class Connections {
           checkOwner();
           return await action(driver);
         } finally {
-          if (!signal.aborted) {
+          if (!timeout.signal.aborted) {
             try { await queryCommand(driver, 'ROLLBACK'); }
             catch (error) { abort(); throw error; }
           }
         }
       };
-      const result = await waitForSession(run(), signal, abort);
+      const result = await waitForSession(run(), timeout.signal, abort);
       checkOwner();
       return result;
     });
@@ -470,7 +481,10 @@ export class Connections {
       if (--queue.size === 0 && this.metadataQueues.get(cfg.id) === queue) this.metadataQueues.delete(cfg.id);
     });
     try { return await waitForSession(task, signal); }
-    finally { clearTimeout(timer); }
+    finally {
+      clearTimeout(timer);
+      cancel?.removeEventListener('abort', supersede);
+    }
   }
 
   async closeQuery(scope: QueryScope, preserveLoss = false) {
@@ -506,7 +520,7 @@ export class Connections {
       requirePinnedMySqlCa(current);
       const secret = requireSavedPassword(password);
       requireApprovedTransport(current, secret);
-      const d = driver = await open(current, secret, onLost, setup);
+      const d = driver = await open(current, secret, onLost, setup, productionTimeout());
       try {
         setup.throwIfAborted();
         if (prepare) await prepare(d);
@@ -522,7 +536,7 @@ export class Connections {
   }
   private async savedCredential(cfg?: ConnConfig): Promise<{ stored?: string; password: string | null }> {
     if (!cfg) return { password: '' };
-    const stored = cfg.passwordKey ? await this.ctx.secrets.get(secretKey(cfg)) : undefined;
+    const stored = cfg.passwordKey ? await this.ctx.secrets.get(credentialKey(cfg.id, cfg.passwordKey)) : undefined;
     if (stored !== undefined) {
       try {
         const record = JSON.parse(stored);
@@ -532,22 +546,30 @@ export class Connections {
       } catch { /* A malformed secret cannot authorize a login. */ }
       return { stored, password: null };
     }
-    const legacy = await this.ctx.secrets.get(legacySecretKey(cfg));
+    const legacy = await this.ctx.secrets.get(legacyPasswordKey(cfg.id, cfg.passwordKey));
     // Legacy profiles with no stored secret historically connected with an empty password.
     return { stored: legacy, password: !cfg.passwordKey && legacy === undefined ? '' : null };
   }
 
   private liveSecretKeys(id: string) {
-    const { cfg: saved, revision, confirmed } = this.readProfile(id);
-    return { revision, confirmed, keys: !saved ? [] : saved.passwordKey ? [secretKey(saved)] : [legacySecretKey(saved)] };
+    const { cfg: saved, revision, confirmed, retireCredentials } = this.readProfile(id);
+    return { revision, confirmed, retired: !saved && retireCredentials === true, keys: saved ? passwordKeys(id, saved.passwordKey) : [] };
   }
 
-  private retrySecretCleanup() {
-    return this.secretsCleanup.retry(id => this.liveSecretKeys(id), this.ctx.secrets).catch(() => 0);
+  private retrySecretCleanup(retirement?: Retirement) {
+    return this.secretsCleanup.retry(id => this.liveSecretKeys(id), this.ctx.secrets, retirement).catch(() => 1);
   }
 
-  private queueSecretCleanup(saved: ConnConfig, key: string, revision: number) {
-    this.secretsCleanup.enqueue(saved.id, key, revision, saved.passwordKey);
+  private prepareRetirement(saved: ConnConfig, revision: number) {
+    try {
+      const generations = this.profiles.credentialGenerations(saved.id, revision - 1);
+      for (const cfg of [saved, ...this.legacyProfiles()]) {
+        if (cfg.id === saved.id && cfg.passwordKey) generations.add(cfg.passwordKey);
+      }
+      return this.secretsCleanup.prepareRetirement(saved.id, revision, generations);
+    } catch (cause) {
+      throw new ConnectionActionError('The connection was not deleted because password cleanup could not be scheduled. Check extension storage and retry Delete Connection. Revoke or rotate the database password if removal cannot be verified.', { cause });
+    }
   }
 
   private assertDraft(id: string, old?: ConnConfig) {
@@ -581,7 +603,7 @@ export class Connections {
     const owned = new Set<Driver>();
     const connect = async () => {
       signal.throwIfAborted();
-      const driver = await open(cfg, secret, undefined, signal);
+      const driver = await open(cfg, secret, undefined, signal, productionTimeout());
       if (signal.aborted) {
         driver.abort();
         signal.throwIfAborted();
@@ -591,13 +613,17 @@ export class Connections {
     };
     const testing = (async () => {
       const driver = await connect();
-      if (cfg.production && warn && driver.schemaForConfirmation) {
+      if (cfg.production && (warn || mysqlProductionAccess(cfg) === 'write') && driver.schemaForConfirmation) {
         try {
           const metadata = await connect();
           await driver.schemaForConfirmation(metadata);
         } catch (e) {
           signal.throwIfAborted();
-          warn(connectionErrorText(e, 'The connection test could not verify the SQL session.'));
+          if (e instanceof MySqlSessionMismatchError) throw e;
+          if (mysqlProductionAccess(cfg) === 'write') {
+            throw new ConnectionActionError('Confirmed writes require a verified MySQL session. Check the database account, Performance Schema access and proxy routing.', { cause: e });
+          }
+          warn?.(connectionErrorText(e, 'The connection test could not verify the SQL session.'));
         }
       }
     })().finally(async () => {
@@ -694,9 +720,8 @@ export class Connections {
     let publicationAttempted = false;
     try {
       const { cfg: saved } = this.assertDraft(id, old);
-      const previousCredential = saved && await this.savedCredential(saved);
-      const credential = cfg ? previousCredential : undefined;
-      const savedPassword = previousCredential?.password;
+      const credential = cfg && saved && await this.savedCredential(saved);
+      const savedPassword = credential?.password;
       const effective = this.profiles.effective(this.assertDraft(id, old));
       if (saved && testedSavedPassword !== undefined && savedPassword !== testedSavedPassword) {
         throw new Error('The saved password changed during the connection test. Open Edit Connection to try again.');
@@ -711,16 +736,17 @@ export class Connections {
         ...cfg, profileRevision: revision, targetRevision: replacement ? revision : saved?.targetRevision,
         postgresSessionAffinity: hasPostgresSessionAffinity(cfg) ? cfg.postgresSessionAffinity : undefined,
         mysqlCancellationRoute: hasMySqlCancellationChoice(cfg) ? cfg.mysqlCancellationRoute : undefined,
+        mysqlWriteApproval: mysqlProductionAccess(cfg) === 'write' ? cfg.mysqlWriteApproval : undefined,
         passwordKey: credentialsChanged ? randomUUID() : saved?.passwordKey,
       };
-      if (saved && (!next || credentialsChanged)) {
-        const keys = saved.passwordKey ? [secretKey(saved), legacySecretKey(saved)] : [legacySecretKey(saved)];
+      const retirement = saved && !next ? this.prepareRetirement(saved, revision) : undefined;
+      if (saved && credentialsChanged) {
         this.assertDraft(id, old);
-        for (const key of keys) this.queueSecretCleanup(saved, key, revision);
+        for (const key of passwordKeys(id, saved.passwordKey)) this.secretsCleanup.enqueue(id, key, revision, saved.passwordKey);
       }
       if (credentialsChanged) {
         // Publish a new credential under its own key before exposing the settings that use it.
-        stagedKey = secretKey(next!);
+        stagedKey = credentialKey(id, next!.passwordKey!);
         stagedToken = this.secretsCleanup.begin(id, stagedKey, next!.passwordKey);
         await this.ctx.secrets.store(stagedKey, JSON.stringify({ id, target: credentialTarget(cfg), password: password ?? '' }));
         this.assertDraft(id, old);
@@ -732,6 +758,9 @@ export class Connections {
       this.assertDraft(id, old);
       const publication = this.profiles.publish(id, revision, next);
       publicationAttempted = true;
+      if (publication === 'uncertain' && retirement) {
+        throw new ConnectionActionError(`The connection deletion could not be confirmed on disk. ${incompleteRemoval}`);
+      }
       if (publication === 'uncertain') throw profilePublicationUncertain();
       if (publication === 'visible-only') this.profiles.reviewVisible(next);
       if (stagedKey) {
@@ -745,15 +774,17 @@ export class Connections {
       if (replacement) this.reachability.delete(id);
       else if (next) this.updateConfigRefs(id, next);
       if (publication === 'visible-only') {
-        void vscode.window.showWarningMessage('The connection update is visible here, but storage could not confirm it on disk. Previous credentials were retained. After reload, open Edit Connection and review the Production and session routing settings.');
+        void vscode.window.showWarningMessage(retirement
+          ? 'Storage could not confirm the profile deletion on disk. If the connection reappears after reload, delete it again.'
+          : 'The connection update is visible here, but storage could not confirm it on disk. Previous credentials were retained. Use persistent local profile storage. After reload, open Edit Connection and review the Production and session routing settings.');
       } else {
         if (publication === 'compaction-pending') {
           void vscode.window.showWarningMessage('The connection update was saved. SQL Workbench could not finish removing old profile settings from disk.');
         }
         await this.pruneLegacyProfiles();
-        if (await this.retrySecretCleanup()) {
-          void vscode.window.showWarningMessage('The connection was saved, but the previous password could not be removed from Secret Storage.');
-        }
+      }
+      if ((retirement || publication !== 'visible-only') && await this.retrySecretCleanup(retirement)) {
+        void vscode.window.showWarningMessage(incompleteRemoval);
       }
     } catch (e) {
       if (stagedKey) {
@@ -763,7 +794,7 @@ export class Connections {
         if (pending && !publicationAttempted) {
           try {
             await this.ctx.secrets.delete(stagedKey);
-            this.secretsCleanup.complete(stagedToken!);
+            if (await this.ctx.secrets.get(stagedKey) === undefined) this.secretsCleanup.complete(stagedToken!);
           } catch { /* Leave the durable record for a later host if SecretStorage is unavailable. */ }
         }
         if (!publicationAttempted) await this.retrySecretCleanup();
@@ -793,6 +824,8 @@ export class Connections {
 
   private reconcileProfiles() {
     const ids = this.sessionIds();
+    const results = this.retainedResultProfiles();
+    for (const cfg of results) ids.add(cfg.id);
     if (!ids.size) return;
     const legacy = this.legacyProfiles();
     let changed = false;
@@ -802,6 +835,7 @@ export class Connections {
       try { saved = this.profiles.effective(this.profiles.read(id, legacy.find(cfg => cfg.id === id))); }
       catch { continue; } // Dispatch checks the current record again. Only a verified change can retire the session.
       const stale = (cfg: ConnConfig) => !saved || !sameRetainedTarget(saved, cfg);
+      if (results.some(cfg => cfg.id === id && stale(cfg))) changed = true;
       const session = this.sessions.get(id);
       const metadata = this.metadataSessions.get(id);
       const queries = [...this.querySessions.keys()].filter(scope => scope.cfg.id === id);
@@ -839,8 +873,6 @@ export class Connections {
     return this.disposing = Promise.allSettled([...retiring, ...[...this.sessionIds()].map(id => this.disconnect(id))]).then(() => {});
   }
 }
-const secretKey = (cfg: ConnConfig) => `dbClient.credential.${encodeURIComponent(cfg.id)}.${encodeURIComponent(cfg.passwordKey!)}`;
-const legacySecretKey = (cfg: ConnConfig) => `dbClient.password.${cfg.id}${cfg.passwordKey ? '.' + cfg.passwordKey : ''}`;
 
 function requireSavedPassword(password: string | null) {
   if (password === null) throw new ConnectionActionError('The saved password is unavailable or its connection settings could not be verified. Open Edit Connection and choose Enter Password to authorize this login.');
@@ -867,6 +899,42 @@ async function promptEngine(current?: ConnConfig['engine']) {
   const options = selected ? [selected, ...engines.filter(item => item !== selected)] : engines;
   return (await vscode.window.showQuickPick(options,
     { placeHolder: 'Database engine', ignoreFocusOut: true }))?.engine;
+}
+
+const sameTlsEndpoint = (a: ConnConfig, b: ConnConfig) =>
+  a.engine === b.engine && a.host === b.host && a.port === b.port;
+const tlsNameRequired = (cfg: ConnConfig) =>
+  cfg.host.startsWith('/') || (cfg.engine !== 'postgres' && !!isIP(cfg.host));
+const networkAddress = (cfg: ConnConfig) =>
+  (isIP(cfg.host) === 6 ? '[' + displayLabel(cfg.host) + ']' : displayLabel(cfg.host)) + ':' + cfg.port;
+
+function loginDestination(cfg: ConnConfig) {
+  const address = networkAddress(cfg);
+  if (!effectiveSsl(cfg)) return address;
+  const name = cfg.tlsServerName || (tlsNameRequired(cfg) ? undefined : cfg.host);
+  return address + (name ? ' · TLS certificate ' + displayLabel(name) : ' · TLS certificate hostname required');
+}
+
+async function promptTlsServerName(cfg: ConnConfig) {
+  if (!effectiveSsl(cfg) || (cfg.host.startsWith('/') && cfg.engine !== 'postgres')) {
+    cfg.tlsServerName = undefined;
+    return true;
+  }
+  const required = tlsNameRequired(cfg);
+  const serverName = await vscode.window.showInputBox({
+    prompt: 'TLS certificate hostname for ' + networkAddress(cfg) + (required
+      ? '. Enter the DNS name on the server certificate.'
+      : '. Leave empty to verify ' + displayLabel(cfg.host) + ' or enter the certificate name for a forwarded connection.'),
+    value: cfg.tlsServerName ?? '', ignoreFocusOut: true,
+    validateInput: value => {
+      if ((!value && required) || (cfg.engine !== 'postgres' && isIP(value))) return 'Enter the DNS name on the server certificate';
+      if (/[\s\u0000-\u001f\u007f]/.test(value) || value.length > 253) return 'Enter a host name without whitespace, up to 253 characters';
+      return undefined;
+    },
+  });
+  if (serverName === undefined) return false;
+  cfg.tlsServerName = serverName.trim() || undefined;
+  return true;
 }
 
 function connectionFields(draft: ConnectionDraft, old?: ConnConfig) {
@@ -933,20 +1001,9 @@ function connectionFields(draft: ConnectionDraft, old?: ConnConfig) {
             if (answer !== approve) return false;
           }
         }
-        cfg.ssl = pick.ssl;
-        cfg.ca = ca;
-        cfg.caFingerprint = fingerprint;
-        if (!pick.ssl) cfg.tlsServerName = undefined;
-        else if (localEndpoint(cfg.host) && (!socket || postgres)) {
-          const serverName = await vscode.window.showInputBox({
-            prompt: socket ? 'TLS certificate hostname for this local socket' : 'TLS certificate hostname (optional for a forwarded connection)',
-            value: cfg.tlsServerName ?? '', ignoreFocusOut: true,
-            validateInput: value => ((!socket && !value) || value.trim() && !/[\u0000-\u0020\u007f]/.test(value) && value.length <= 253)
-              ? undefined : socket ? 'Enter a host name without whitespace' : 'Enter a host name without whitespace, or leave it empty',
-          });
-          if (serverName === undefined) return false;
-          cfg.tlsServerName = serverName.trim() || undefined;
-        }
+        const next = { ...cfg, ssl: pick.ssl, ca, caFingerprint: fingerprint };
+        if (!(await promptTlsServerName(next))) return false;
+        Object.assign(cfg, next);
         return true;
       },
     },
@@ -971,7 +1028,7 @@ function connectionFields(draft: ConnectionDraft, old?: ConnConfig) {
           { label: 'Close this session only', description: 'Stop closes the connection',
             detail: 'The server may still finish, and commit, the running statement; an open transaction is rolled back. Reads past the row limit run to the end on the server.', verified: false },
           { label: 'Verified cancellation routing', description: 'Stop runs KILL QUERY',
-            detail: 'A second session confirms it reached this session, then stops the statement; the session and its transaction stay open. Simple reads stop at the row limit. If the check fails, Stop closes the connection.', verified: true },
+            detail: 'A second connection verifies this session before stopping the statement. If verification fails, Stop closes the connection. Use SQL LIMIT to bound returned rows, even on verified routes.', verified: true },
         ];
         if (hasMySqlCancellationRoute(cfg)) choices.reverse();
         const pick = await vscode.window.showQuickPick(choices, { title: 'MySQL and MariaDB query cancellation: what should Stop do?',
@@ -984,33 +1041,54 @@ function connectionFields(draft: ConnectionDraft, old?: ConnConfig) {
     {
       label: 'Password', description: undefined,
       async edit() {
+        const prompt = 'Password for ' + loginDestination(cfg);
         if (old && credentialTarget(cfg) === credentialTarget(old)) {
           const keep = { label: 'Keep Saved Password' };
           const enter = { label: 'Enter Password', description: 'Submit an empty password to clear the saved password' };
           const pick = await vscode.window.showQuickPick(draft.password === undefined ? [keep, enter] : [enter, keep],
-            { placeHolder: 'Password for this connection', ignoreFocusOut: true });
+            { placeHolder: prompt, ignoreFocusOut: true });
           if (!pick) return false;
           if (pick === keep) { draft.password = undefined; return true; }
         }
-        return input('Password', draft.password ?? '', v => { draft.password = v; }, { password: true }).edit();
+        return input('Password', draft.password ?? '', v => { draft.password = v; }, { password: true, prompt }).edit();
       },
     },
     {
-      label: 'Production', description: cfg.production === true ? 'Yes' : cfg.production === false ? 'No' : 'Choose a setting',
+      label: 'Production', description: mysqlProductionAccess(cfg) === 'read' ? 'Yes, read-only'
+        : mysqlProductionAccess(cfg) === 'write' ? 'Yes, confirmed writes' : cfg.production === true ? 'Yes' : cfg.production === false ? 'No' : 'Choose a setting',
       async edit() {
-        const items = [
+        const items: { label: string; description?: string; detail?: string; production: boolean; write?: boolean }[] = [
           { label: 'No', production: false },
-          { label: 'Yes', description: 'Ask before running statements that can change data', production: true },
+          { label: 'Yes', description: cfg.engine === 'mysql' ? 'Read-only · use a dedicated reporting login' : 'Ask before running statements that can change data', production: true },
         ];
         // A localhost endpoint can be an SSH tunnel or proxy to a remote server, so protection is opt-out for every host.
-        const pick = await vscode.window.showQuickPick(cfg.production === false ? items : items.reverse(),
+        if (cfg.production !== false) items.reverse();
+        if (cfg.engine === 'mysql') items.push({ label: 'Yes, allow confirmed writes', production: true, write: true,
+          detail: 'Only for a verified direct or session-pinned route. Statements can use all privileges of the login. Stop cannot guarantee rollback.' });
+        const pick = await vscode.window.showQuickPick(items,
           { placeHolder: 'Is this a production database? Choose Yes for databases reached through an SSH tunnel or local proxy.', ignoreFocusOut: true });
         if (!pick) return false;
         cfg.production = pick.production;
-        return true;
+        cfg.mysqlWriteApproval = pick.write ? mysqlWriteApproval(cfg) : undefined;
+        return approveSocketOwner(cfg);
       },
     },
   ];
+}
+
+/** Record which account may serve a passwordless production socket; connecting re-checks the owner every time. */
+async function approveSocketOwner(cfg: ConnConfig) {
+  let uid: number | undefined;
+  // A missing or unsafe socket is reported when connecting.
+  try { uid = productionSocketOwner(cfg); } catch { return true; }
+  if (uid === undefined || trustedSocketOwner(cfg, uid)) return true;
+  const approve = 'Approve Owner';
+  const answer = await vscode.window.showWarningMessage('Trust the account that owns this production socket?', {
+    modal: true, detail: `${cfg.host}\nOwner: uid ${uid}\nAny process running as this account can answer as the production server. Approve it only if it runs the database server.`,
+  }, approve);
+  if (answer !== approve) return false;
+  cfg.socketOwner = socketOwnerApproval(cfg, uid);
+  return true;
 }
 
 /** Ask for connection details step by step. Returns undefined if the user escapes any step. */
@@ -1019,9 +1097,10 @@ export async function promptConnection(old?: ConnConfig): Promise<ConnectionDraf
   if (!engine) return;
   const postgres = engine === 'postgres';
   const draft: ConnectionDraft = { cfg: old ? { ...old, engine } : {
-    id: randomUUID(), name: '', engine, host: '127.0.0.1', port: postgres ? 5432 : 3306, user: postgres ? 'postgres' : 'root',
+    id: randomUUID(), name: '', engine, host: '127.0.0.1', port: postgres ? 5432 : 3306, user: postgres ? 'postgres' : engine === 'mysql' ? '' : 'root',
   } };
   for (const field of connectionFields(draft, old)) {
+    if (field.label === 'Use SSL' && old && !sameTlsEndpoint(draft.cfg, old)) draft.cfg.tlsServerName = undefined;
     if (field.label === 'Production' && old && endpointTarget(draft.cfg) !== endpointTarget(old)) draft.cfg.production = undefined;
     if (!(await field.edit())) return;
   }
@@ -1030,10 +1109,22 @@ export async function promptConnection(old?: ConnConfig): Promise<ConnectionDraf
 
 export async function reviseConnection(draft: ConnectionDraft, old?: ConnConfig): Promise<boolean> {
   const { cfg } = draft;
+  let tlsReviewed = false;
+  function invalidateChoices(previous: ConnConfig) {
+    if (!sameTlsEndpoint(previous, cfg)) {
+      cfg.tlsServerName = undefined;
+      tlsReviewed = false;
+    }
+    if (credentialTarget(cfg) !== credentialTarget(previous)) draft.password = undefined;
+    if (endpointTarget(cfg) !== endpointTarget(previous)) {
+      cfg.production = undefined;
+      cfg.mysqlWriteApproval = undefined;
+    }
+  }
   while (true) {
     const fields = connectionFields(draft, old);
     const field = await vscode.window.showQuickPick([
-      { label: 'Retry Connection', edit: undefined },
+      { label: 'Retry Connection', detail: loginDestination(cfg), edit: undefined },
       {
         label: 'Database engine', description: engines.find(item => item.engine === cfg.engine)?.label,
         async edit() { cfg.engine = (await promptEngine(cfg.engine)) ?? cfg.engine; },
@@ -1041,6 +1132,13 @@ export async function reviseConnection(draft: ConnectionDraft, old?: ConnConfig)
       ...fields,
     ], { placeHolder: 'Select a setting to edit or retry the connection', ignoreFocusOut: true });
     if (!field) return false;
+    // Review the certificate before entering a password or retrying with an existing credential.
+    if ((!field.edit || field.label === 'Password') && effectiveSsl(cfg) && !tlsReviewed) {
+      const previous = { ...cfg };
+      if (!(await promptTlsServerName(cfg))) continue;
+      invalidateChoices(previous);
+      tlsReviewed = true;
+    }
     // A changed target needs its own Stop and Production choices before Retry can test it.
     if (!field.edit) {
       const cancellation = fields.find(f => f.label === 'Query cancellation');
@@ -1048,11 +1146,10 @@ export async function reviseConnection(draft: ConnectionDraft, old?: ConnConfig)
         (typeof cfg.production === 'boolean' || await fields.find(f => f.label === 'Production')!.edit())) return true;
       continue;
     }
-    const target = credentialTarget(cfg);
-    const productionTarget = endpointTarget(cfg);
-    await field.edit();
-    if (credentialTarget(cfg) !== target) draft.password = undefined;
-    if (endpointTarget(cfg) !== productionTarget) cfg.production = undefined;
+    const previous = { ...cfg };
+    const edited = await field.edit();
+    if (field.label === 'Use SSL' && edited) tlsReviewed = true;
+    invalidateChoices(previous);
   }
 }
 

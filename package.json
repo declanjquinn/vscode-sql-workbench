@@ -2,8 +2,8 @@
   "name": "vscode-sql-workbench",
   "displayName": "SQL Workbench",
   "description": "A simple MySQL, MariaDB, and PostgreSQL client laid out like MySQL Workbench.",
-  "version": "0.0.1",
-  "publisher": "local",
+  "version": "0.0.3",
+  "publisher": "declanjquinn",
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
@@ -20,11 +20,13 @@
     "onStartupFinished"
   ],
   "scripts": {
-    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --external:pg-native --outfile=dist/extension.js && esbuild src/query-editor-webview.ts --bundle --format=iife --outfile=dist/query-editor.js",
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --external:pg-native --define:process.env.NODE_PG_FORCE_NATIVE=undefined \"--banner:js='use strict';module.paths.length=0\" --outfile=dist/extension.js && esbuild src/query-editor-webview.ts --bundle --format=iife --outfile=dist/query-editor.js",
     "check": "tsc --noEmit",
     "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license",
     "test": "node --test src/sql.test.ts src/sql-completion.test.ts src/column-completion.test.ts src/postgres-connection.test.ts src/mysql-packet-limit.test.ts src/operation-target.test.ts test/*.test.cjs",
     "test:db": "bash test/integration/run.sh",
+    "test:mysql-proxy": "DBCLIENT_TEST_PROXY=1 bash test/integration/start.sh -- node --test test/integration/mysql-proxy.test.mjs",
+    "test:mysql-staging": "node --test scripts/check-mysql-staging.mjs",
     "test:db:versions": "bash test/integration/versions.sh",
     "test:vscode": "npm run package && DBCLIENT_TEST_USE_VSIX=1 bash test/integration/run.sh -- node --test test/vscode/production-ui.test.mjs",
     "test:release": "bash scripts/test-release.sh"
@@ -349,12 +351,20 @@
         "command": "dbClient.executeCurrent",
         "key": "ctrl+enter",
         "mac": "cmd+enter",
-        "when": "editorTextFocus && editorLangId == sql"
+        "when": "editorTextFocus && editorLangId == sql && !inlineChatVisible && !isMergeEditor"
       }
     ],
     "configuration": {
       "title": "SQL Workbench",
       "properties": {
+        "dbClient.mysqlProductionTimeoutSeconds": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 3600,
+          "scope": "machine",
+          "description": "Production MySQL statement timeout in seconds for new sessions. Caps eligible SELECTs on the server and requests Stop for longer editor statements. A disconnected statement may still commit."
+        },
         "dbClient.recordProductionSql": {
           "type": "boolean",
           "default": false,
@@ -365,7 +375,7 @@
           "type": "integer",
           "default": 1000,
           "minimum": 0,
-          "description": "Maximum rows displayed for a result. 0 disables the cap. Select Rows adds LIMIT, so the server stops there. Other simple reads stop on the server on PostgreSQL, and on MySQL/MariaDB connections with verified cancellation routing. Otherwise the server still sends every row and SQL Workbench discards the rest (see the README)."
+          "description": "Maximum rows displayed for a result. 0 disables the row cap. Select Rows adds LIMIT. For MySQL and MariaDB, use an explicit LIMIT in table and view queries to bound server work. The display cap discards extra rows without cancelling those queries. PostgreSQL can stop simple reads on the server."
         },
         "dbClient.lockWaitTimeout": {
           "type": "integer",

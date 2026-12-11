@@ -15,8 +15,7 @@ test('MySQL-family writes are recognized even with CTEs, comments, or alternate 
       'WITH ids AS (SELECT 1) DELETE FROM orders WHERE id = 5', '/*! UPDATE orders SET fee = 5 */',
     ]) assert.equal(mayWriteNontransactionally(sql, dialect), true, sql);
     for (const sql of [
-      'SELECT * FROM orders', 'SHOW WARNINGS', 'ROLLBACK WORK', 'ALTER TABLE orders ADD COLUMN note TEXT',
-      "WITH words AS (SELECT 'update' AS name) SELECT name FROM words", 'WITH ids AS (SELECT 1) SELECT * FROM ids FOR UPDATE',
+      'SELECT 1', 'SHOW WARNINGS', 'ROLLBACK WORK', 'ALTER TABLE orders ADD COLUMN note TEXT',
     ]) assert.equal(mayWriteNontransactionally(sql, dialect), false, sql);
     assert.equal(mysqlRecoveryStatement('ROLLBACK TO SAVEPOINT before_import', dialect), 'rollback');
     assert.equal(mysqlRecoveryStatement('/* check remaining errors */ SHOW WARNINGS LIMIT 5', dialect), 'diagnostics');
@@ -251,6 +250,17 @@ test('readsOnly: characters the servers lex differently are never assumed safe',
   assert.ok(readsOnly('SELECT $é$x$é$ FROM "tëst" -- é', 'postgres'));
 });
 
+test('production confirms MariaDB MSSQL bracket names, which the safety lexer cannot read', () => {
+  for (const dialect of ['mysql', 'mariadb'] as const) {
+    for (const sql of ["SHOW COLUMNS FROM [x'] WHERE SETVAL(s, 1000) IS NULL OR fw() IS NULL -- '", 'SHOW COLUMNS FROM [x#] WHERE fw() IS NULL']) {
+      assert.equal(readsOnly(sql, dialect), false, sql);
+      assert.equal(requiresProductionConfirmation(sql, dialect), true, sql);
+    }
+    // Brackets inside strings and comments are inert.
+    assert.equal(requiresProductionConfirmation("SHOW COLUMNS FROM t LIKE '[a]%' -- [", dialect), false);
+  }
+});
+
 test('split: MariaDB quotes, line comments and executable comments', () => {
   const query = 'SELECT 1 AS `a;b` # comment; ignored';
   const executable = '/*M!100100 SET @example = 1 */';
@@ -361,6 +371,20 @@ test('a stored program the splitter misjudges makes the split uncertain for Run 
     // The piece that starts the block is allowed: cut short, it is a syntax error.
     ['CREATE PROCEDURE p() IF @x THEN SELECT 1; END IF;', 'mysql'],
   ] as const) assert.ok(!at(sql, dialect, 'SELECT 1'), sql);
+});
+
+test('the DELIMITER line-start check stays linear on one long line of statement starts', () => {
+  // Rescanning the line at each `;delimiter ` took seconds here, four times as long per doubling.
+  const line = ';delimiter '.repeat(64_000);
+  const started = performance.now();
+  assert.equal(splitStatements(line, 'mysql').length, 64_000);
+  assert.equal(isCompleteStatementSelection(`SELECT 1;\n[x];\n${line}`, 'mysql', 0, 9), true);
+  assert.ok(performance.now() - started < 1000);
+  // Only blanks before it on its line still make it the client's command.
+  for (const lead of ['', '  ', '\t', '\r', ' ', ' \r\n ']) {
+    assert.deepEqual(texts(`SELECT 1;\n${lead}delimiter //\nSELECT 2//`, 'mysql'), ['SELECT 1', 'SELECT 2'], JSON.stringify(lead));
+  }
+  assert.deepEqual(texts('SELECT 1; delimiter //', 'mysql'), ['SELECT 1', 'delimiter //']);
 });
 
 test('statementAt keeps a cursor just past a custom delimiter with its statement', () => {
@@ -593,6 +617,22 @@ test('show and toCsv', () => {
   assert.ok(Date.now() - started < 1000);
 });
 
+test('a CSV export cannot start with a sep= line that picks a delimiter the formula guard ignores', () => {
+  assert.equal(toCsv([['sep=|'], ['a|=1+1']]), '"sep=|"\r\na|=1+1');
+  assert.equal(toCsv([['SEP=#', 'b']]), '"SEP=#",b');
+  assert.equal(toCsv([['id'], ['sep=|']]), 'id\r\nsep=|');
+});
+
+test('a PostgreSQL dollar-quote tag with a lone surrogate or U+FFFD is uncertain: the driver sends both as U+FFFD', () => {
+  const call = 'SELECT $\uFFFD$ $\uD800$, public.bump() AS x, $\uD800$ $\uFFFD$';
+  const cte = 'WITH x AS (SELECT $\uFFFD$ $\uD800$), d AS (DELETE FROM public.t RETURNING 1), y AS (SELECT $\uD800$ $\uFFFD$) SELECT 1 AS v';
+  assert.equal(readsOnly(call, 'postgres'), false);
+  assert.equal(requiresProductionConfirmation(call, 'postgres'), true);
+  assert.match(highRiskReason(cte, 'postgres') ?? '', /DELETE/);
+  // A well-formed surrogate pair is sent as its own bytes.
+  assert.equal(requiresProductionConfirmation('SELECT $\u{1F600}$ x $\u{1F600}$', 'postgres'), false);
+});
+
 test('production PostgreSQL confirms relations, casts and operator expressions', () => {
   for (const sql of ['SELECT * FROM t', 'SELECT 1::some_type', 'SELECT 1 + 2', 'SELECT 1 WHERE TRUE', 'TABLE t', 'WITH q AS (SELECT 1) SELECT * FROM q']) {
     assert.equal(requiresProductionConfirmation(sql, 'postgres'), true, sql);
@@ -664,6 +704,43 @@ test('high-risk statements: UPDATE or DELETE without a top-level WHERE, TRUNCATE
   ]);
 });
 
+test('MariaDB SET STATEMENT ... FOR and ANALYZE FORMAT=... are classified by the statement they run', () => {
+  const deleteAll = 'This DELETE has no WHERE clause and can delete every row.';
+  for (const dialect of ['mysql', 'mariadb'] as const) {
+    for (const [sql, reason] of [
+      ['SET STATEMENT max_statement_time=0 FOR DELETE FROM orders', deleteAll],
+      ['SET STATEMENT max_statement_time=0 FOR UPDATE orders SET fee = 0', 'This UPDATE has no WHERE clause and can change every row.'],
+      ['SET STATEMENT max_statement_time=0 FOR DROP TABLE orders', 'DROP permanently removes database objects and any data in them.'],
+      ['SET STATEMENT max_statement_time=0, lock_wait_timeout=5 FOR TRUNCATE TABLE orders', 'TRUNCATE deletes every row.'],
+      ['ANALYZE FORMAT=JSON DELETE FROM orders', deleteAll],
+      ['SET STATEMENT max_statement_time=0 FOR DELETE FROM orders WHERE id = 1', undefined],
+      ['SET STATEMENT max_statement_time=0 FOR SELECT * FROM orders FOR UPDATE', undefined],
+      ['SET STATEMENT max_statement_time=0 FOR DROP TEMPORARY TABLE scratch', undefined],
+      ['EXPLAIN FORMAT=JSON DELETE FROM orders', undefined], ['ANALYZE TABLE orders', undefined],
+    ] as const) assert.equal(highRiskReason(sql, dialect), reason, sql);
+    for (const sql of ['SET STATEMENT lock_wait_timeout=5 FOR ALTER TABLE orders ADD note TEXT', 'SET STATEMENT max_statement_time=0 FOR DROP TABLE orders']) {
+      assert.equal(mayImplicitlyCommit(sql, dialect), true, sql);
+    }
+    assert.equal(mayImplicitlyCommit('SET STATEMENT max_statement_time=0 FOR SELECT 1', dialect), false);
+    for (const sql of ['SET STATEMENT max_statement_time=0 FOR UPDATE orders SET fee = 5', 'ANALYZE FORMAT=JSON UPDATE orders SET fee = 5', 'ANALYZE DELETE FROM orders',
+      'SET STATEMENT max_statement_time=0 FOR SELECT * FROM orders', 'ANALYZE FORMAT=JSON SELECT * FROM orders']) {
+      assert.equal(mayWriteNontransactionally(sql, dialect), true, sql);
+    }
+    assert.equal(mayWriteNontransactionally('ANALYZE TABLE orders', dialect), false);
+  }
+});
+
+test('a versioned comment whose keyword is glued to its version digits is still high-risk', () => {
+  const unchecked = 'This SQL could not be fully checked and may run UPDATE, DELETE, TRUNCATE or DROP.';
+  for (const dialect of ['mysql', 'mariadb'] as const) {
+    for (const sql of ['/*!50000DROP TABLE orders*/', '/*!50000DELETE FROM orders*/', '/*!50000TRUNCATE orders*/',
+      '/*!50000UPDATE orders SET fee = 5*/', '/*M!100000DROP TABLE orders*/']) {
+      assert.equal(highRiskReason(sql, dialect), unchecked, sql);
+    }
+    assert.equal(highRiskReason('SELECT /*!50000SQL_NO_CACHE*/ 1', dialect), undefined);
+  }
+});
+
 test('production reviews optimizer hints while ordinary SQL comments remain harmless', () => {
   for (const dialect of ['mysql', 'mariadb', 'postgres'] as const) {
     assert.ok(requiresProductionConfirmation('SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1', dialect));
@@ -671,16 +748,20 @@ test('production reviews optimizer hints while ordinary SQL comments remain harm
   }
 });
 
-test('production MySQL and MariaDB confirm relation queries whose effects are unknown', () => {
+test('production MySQL and MariaDB confirm and track partial effects for unverified reads', () => {
   for (const dialect of ['mysql', 'mariadb'] as const) {
-    for (const sql of ['SELECT * FROM v', 'SELECT id FROM shop.v LIMIT 1000', 'WITH q AS (SELECT 1) SELECT * FROM q',
-      'SHOW DATABASES WHERE @x := 1', 'SELECT @x := 1']) {
+    for (const sql of ['SELECT * FROM v', 'SELECT id FROM shop.v LIMIT 1000', 'WITH q AS (SELECT * FROM v) SELECT * FROM q',
+      'WITH ids AS (SELECT 1) SELECT * FROM ids FOR UPDATE', 'TABLE shop.v', '(SELECT * FROM shop.v)', 'VALUES ROW(f())',
+      'SELECT shop.visit()', 'EXPLAIN ANALYZE SELECT * FROM shop.v', 'SHOW DATABASES WHERE @x := 1', 'SELECT @x := 1']) {
       assert.ok(requiresProductionConfirmation(sql, dialect), sql);
+      assert.ok(mayWriteNontransactionally(sql, dialect), sql);
     }
-    for (const sql of ["SELECT 1, 'value' AS note, TRUE, NULL;", 'SHOW WARNINGS', 'USE shop']) {
+    for (const sql of ["SELECT 1, 'value' AS note, TRUE, NULL;", 'SHOW WARNINGS', 'SHOW STATUS', 'USE shop']) {
       assert.ok(!requiresProductionConfirmation(sql, dialect), sql);
+      assert.ok(!mayWriteNontransactionally(sql, dialect), sql);
     }
   }
+  assert.ok(!mayWriteNontransactionally('SELECT * FROM v', 'postgres'));
 });
 
 test('only full non-chaining PostgreSQL transaction endings qualify for bound session recovery', () => {

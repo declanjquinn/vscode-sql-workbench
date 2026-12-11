@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { commandMessage, connectionTarget, credentialTarget, displayName, displaySql, effectiveSsl, endpointTarget, hasPostgresSessionAffinity, matchesQueryBinding, mysqlGridProofRequired,
-  hasMySqlCancellationRoute, mysqlCancellationApproval, sameRetainedTarget, postgresIsolationApproval, requirePostgresUserStatement,
-  requireApprovedTransport, targetLabel } from './operation-target.ts';
+  hasMySqlCancellationRoute, mysqlCancellationApproval, mysqlProductionAccess, mysqlWriteApproval, requireMySqlUserStatement, sameRetainedTarget, postgresIsolationApproval, requirePostgresUserStatement,
+  requireApprovedTransport, requireTrustedSocket, socketOwnerApproval, targetLabel, trustedSocketOwner } from './operation-target.ts';
 import type { ConnConfig } from './drivers.ts';
 
 const profile: ConnConfig = {
@@ -27,12 +31,35 @@ test('a literal Unicode escape remains distinguishable from a hidden character i
 });
 
 test('target labels use the confirmed database and visibly distinguish production profiles', () => {
-  assert.equal(targetLabel(profile, 'selected_database'), 'Production · Warehouse · 127.0.0.1:3306 · Database selected_database');
+  assert.equal(targetLabel(profile, 'selected_database'), 'Production · Warehouse · 127.0.0.1:3306 · Read-only · Database selected_database');
   assert.equal(targetLabel({ ...profile, production: false }, 'selected_database'),
     'Connection · Warehouse · 127.0.0.1:3306 · Database selected_database');
-  assert.equal(targetLabel(profile), 'Production · Warehouse · 127.0.0.1:3306 · Database (none)');
+  assert.equal(targetLabel(profile), 'Production · Warehouse · 127.0.0.1:3306 · Read-only · Database (none)');
   assert.match(targetLabel(profile, 'selected_database', 'statement', undefined, { role: 'owner@localhost' }),
     /Configured login reader · Effective account owner@localhost/);
+});
+
+test('production MySQL defaults to reporting and binds write approval to one endpoint', () => {
+  const read = { ...profile, ssl: true };
+  const write = { ...read, mysqlWriteApproval: mysqlWriteApproval(read) };
+  assert.equal(mysqlProductionAccess(read), 'read');
+  assert.equal(mysqlProductionAccess(write), 'write');
+  assert.equal(sameRetainedTarget(read, write), false);
+  assert.equal(sameRetainedTarget(read, { ...read, production: false }), false);
+  assert.equal(matchesQueryBinding(write, connectionTarget(read)), true);
+  for (const change of [{ host: 'db.example' }, { port: 3307 }, { user: 'report' }, { database: 'other' },
+    { caFingerprint: 'another' }, { tlsServerName: 'db.example' }]) {
+    assert.equal(mysqlProductionAccess({ ...write, ...change }), 'read');
+  }
+  for (const sql of ['SELECT COUNT(*) FROM t', 'WITH items AS (SELECT id FROM t) SELECT * FROM items', 'SHOW TABLES', 'USE shop', 'ROLLBACK']) {
+    requireMySqlUserStatement(read, sql);
+  }
+  for (const sql of ['UPDATE t SET a=1', 'START TRANSACTION READ WRITE', 'CALL report()', 'SET ROLE ALL', 'COMMIT',
+    'DELETE FROM t', 'CREATE TABLE a (id INT)', 'SELECT * FROM t FOR UPDATE', 'SELECT 1 INTO @a',
+    'SELECT 1; SELECT 2', 'SELECT /*+ MAX_EXECUTION_TIME(600000) */ 1', 'WITH q AS (SELECT 1) DELETE FROM t']) {
+    assert.throws(() => requireMySqlUserStatement(read, sql), /read-only/);
+    requireMySqlUserStatement(write, sql);
+  }
 });
 
 test('PostgreSQL labels distinguish the login database, selected schema and transaction controls', () => {
@@ -149,5 +176,34 @@ test('unverified production PostgreSQL permits simple probes and whole-transacti
   for (const sql of ['SELECT value FROM inventory', 'SELECT public.read_summary()', 'BEGIN', 'COMMIT', 'ROLLBACK TO SAVEPOINT probe']) {
     assert.throws(() => requirePostgresUserStatement(pg, sql), /requires a verified endpoint session/i);
     requirePostgresUserStatement({ ...pg, production: false }, sql);
+  }
+});
+
+test('a passwordless production socket must be a socket in a directory others cannot change', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'socket-owner-'));
+  const server = createServer();
+  try {
+    const sock = join(dir, 'mysqld.sock');
+    await new Promise<void>(resolve => server.listen(sock, resolve));
+    const cfg: ConnConfig = { ...profile, host: sock, ssl: false };
+    requireTrustedSocket(cfg);
+    requireTrustedSocket({ ...cfg, production: false, host: join(dir, 'missing') });
+    symlinkSync(sock, join(dir, 'link.sock'));
+    assert.throws(() => requireTrustedSocket({ ...cfg, host: join(dir, 'link.sock') }), /not a socket/);
+    writeFileSync(join(dir, 'file.sock'), '');
+    assert.throws(() => requireTrustedSocket({ ...cfg, host: join(dir, 'file.sock') }), /not a socket/);
+    chmodSync(dir, 0o777);
+    assert.throws(() => requireTrustedSocket(cfg), /Another account can replace/);
+    chmodSync(dir, 0o1777);
+    requireTrustedSocket(cfg);
+    // The approval names the uid and endpoint it was given for.
+    assert.equal(trustedSocketOwner(cfg, 70), false);
+    assert.equal(trustedSocketOwner({ ...cfg, socketOwner: socketOwnerApproval(cfg, 70) }, 70), true);
+    assert.notEqual(socketOwnerApproval(cfg, 70), socketOwnerApproval({ ...cfg, port: 3307 }, 70));
+    assert.notEqual(socketOwnerApproval(cfg, 70), socketOwnerApproval(cfg, 71));
+  } finally {
+    server.close();
+    chmodSync(dir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
   }
 });

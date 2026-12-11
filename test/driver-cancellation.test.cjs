@@ -171,6 +171,17 @@ test('PostgreSQL commands preserve acknowledgement metadata and close on unexpec
     ready('I');
     assert.deepEqual((await read).rows, [['1']]);
 
+    const returning = driver.query('UPDATE items SET value = 1 RETURNING value', [], undefined, 1);
+    await nextTurn();
+    wire.emit('rowDescription', { fields });
+    wire.emit('dataRow', { fields: ['1'] });
+    wire.emit('dataRow', { fields: ['1'] });
+    wire.emit('commandComplete', { text: 'UPDATE 2' });
+    ready('I');
+    const returned = await returning;
+    assert.equal(returned.rows.length, 1);
+    assert.equal(returned.affected, 2, 'the write count must be independent of the display cap');
+
     const unexpected = queryCommand(driver, 'BEGIN');
     await nextTurn();
     wire.emit('rowDescription', { fields });
@@ -381,6 +392,7 @@ const mysqlApplyTarget = { schema: 'fixture', table: 'items', columns: ['id', 'v
 const stalled = () => new Promise(() => {});
 const mysqlApplyFixture = stall => {
   const queries = [];
+  const integrity = { foreign_key_checks: 'ON', unique_checks: 'ON' };
   let aborted = 0;
   const d = {
     engine: 'mysql',
@@ -391,9 +403,14 @@ const mysqlApplyFixture = stall => {
     async prepareOnly() {},
     async query(sql) {
       queries.push(sql);
-      if (sql.startsWith('SHOW SESSION VARIABLES')) return { rows: [['innodb_lock_wait_timeout', '5'], ['lock_wait_timeout', '5']] };
+      if (sql.startsWith('SHOW SESSION VARIABLES')) {
+        if (sql.includes('innodb_lock_wait_timeout')) return { rows: [['innodb_lock_wait_timeout', '5'], ['lock_wait_timeout', '5']] };
+        return { rows: [
+          ['character_set_client', 'utf8mb4'], ['character_set_connection', 'utf8mb4'], ['character_set_results', 'utf8mb4'],
+          ['time_zone', 'UTC'], ['tx_read_only', 'OFF'], ...Object.entries(integrity).filter(([name]) => sql.includes(`'${name}'`)),
+        ] };
+      }
       if (sql.startsWith('SHOW CREATE TABLE')) return { fields: ['Table', 'Create Table'], rows: [['items', 'CREATE TABLE items (id INT PRIMARY KEY, value INT)']] };
-      if (sql.startsWith('SHOW VARIABLES WHERE')) return { rows: [['character_set_client', 'utf8mb4'], ['character_set_connection', 'utf8mb4'], ['character_set_results', 'utf8mb4'], ['time_zone', 'UTC'], ['tx_read_only', 'OFF']] };
       if (sql.startsWith('SELECT 1 FROM')) return { rows: [] };
       if (sql.startsWith('SELECT t.ENGINE')) return { rows: [['InnoDB', 'YES']] };
       if (sql.startsWith('SELECT COLUMN_NAME')) return { rows: [] };
@@ -410,8 +427,58 @@ const mysqlApplyFixture = stall => {
       return { affected: 1, rows: [] };
     },
   };
-  return { d, queries, get aborted() { return aborted; } };
+  return { d, queries, integrity, get aborted() { return aborted; } };
 };
+
+test('grid Apply requires positive session evidence of each MySQL/MariaDB integrity setting before writing', async () => {
+  const { applyEdits } = await import('../src/drivers.ts');
+  const { ConnectionActionError } = await import('../src/connection-error.ts');
+  const edit = { sql: 'INSERT INTO items (id, value) VALUES (?, ?)', params: [1, 2] };
+  for (const engine of ['mysql', 'mariadb']) {
+    for (const name of ['foreign_key_checks', 'unique_checks', 'check_constraint_checks']) {
+      for (const value of ['OFF', '0', 'unknown', undefined]) {
+        if (engine === 'mysql' && name === 'check_constraint_checks' && value === undefined) continue;
+        const { d, queries, integrity } = mysqlApplyFixture();
+        d.engine = engine;
+        if (engine === 'mariadb') integrity.check_constraint_checks = '1';
+        if (value === undefined) delete integrity[name];
+        else integrity[name] = value;
+        await assert.rejects(applyEdits(d, [edit], undefined, mysqlApplyTarget),
+          error => error instanceof ConnectionActionError && error.message.includes(name));
+        assert.ok(queries.some(sql => sql.startsWith('ROLLBACK')));
+        assert.ok(!queries.some(sql => /^(?:INSERT|COMMIT|SET)\b/.test(sql)));
+      }
+    }
+    const { d, integrity } = mysqlApplyFixture();
+    d.engine = engine;
+    integrity.foreign_key_checks = '1';
+    if (engine === 'mariadb') integrity.check_constraint_checks = 'ON';
+    assert.equal(await applyEdits(d, [edit], undefined, mysqlApplyTarget), 'committed');
+  }
+});
+
+test('MySQL and MariaDB refuse spatial columns both in the original grid and when locking a row', async () => {
+  const { editTarget, applyEdits } = await import('../src/drivers.ts');
+  for (const engine of ['mysql', 'mariadb']) {
+    const { d, queries, integrity } = mysqlApplyFixture();
+    d.engine = engine;
+    if (engine === 'mariadb') integrity.check_constraint_checks = 'ON';
+    d.source = async () => mysqlApplyTarget;
+    const raw = [{ columnType: 3 }, { columnType: 0xff }];
+    const check = { sql: 'SELECT id, value FROM items WHERE id = ? LIMIT 2 FOR UPDATE', params: [1], row: [1, null] };
+    const original = d.queryBound;
+    d.queryBound = async function (sql, ...args) {
+      if (sql.startsWith('SELECT k.column_name')) return { rows: [['id']] };
+      if (sql === check.sql) return { raw, rows: [check.row] };
+      return original.call(this, sql, ...args);
+    };
+    assert.match(await editTarget(d, raw), /read only.*GEOMETRY/i);
+    const edit = { sql: 'UPDATE items SET value = ? WHERE id = ?', params: ['changed', 1], check };
+    await assert.rejects(applyEdits(d, [edit], undefined, mysqlApplyTarget), /GEOMETRY/);
+    assert.ok(queries.some(sql => sql.startsWith('ROLLBACK')));
+    assert.ok(!queries.includes(edit.sql));
+  }
+});
 
 test('MySQL grid read-only reasons omit catalog errors and unverified catalog values', async () => {
   const { editTarget } = await import('../src/drivers.ts');
@@ -590,7 +657,7 @@ test('PostgreSQL grid keys require a stable type when displayed and under the Ap
         queries.push(sql);
         if (sql.startsWith('SHOW ')) return { rows: [[settings[sql.split(' ')[1]]]] };
         if (sql.includes('pg_catalog.pg_settings')) return { rows: [['lock_timeout', '100'], ['statement_timeout', '100']] };
-        if (sql.includes('pg_catalog.to_regclass')) return { rows: [['1']] };
+        if (sql.includes('pg_catalog.to_regclass') || sql.includes('pg_catalog.pg_has_role')) return { rows: [['1']] };
         if (sql.includes('LIMIT 0')) return { raw: [key, label], rows: [] };
         if (sql.includes('SELECT xmin')) return { rows: [['1']] };
         if (sql.includes('pg_get_indexdef')) return { rows: [['id']] };
@@ -726,4 +793,24 @@ test('non-ASCII SQL requires all MySQL session text encodings to be utf8mb4', as
     ['character_set_results', 'utf8mb4'],
   ]), false);
   assert.equal(mysqlSessionUsesUtf8([['character_set_client', 'utf8mb4']]), false);
+});
+
+test('Apply rechecks the Production setting after restoring MySQL wait limits before committing', async () => {
+  const { applyEdits } = await import('../src/drivers.ts');
+  const { d, queries } = mysqlApplyFixture();
+  const query = d.query;
+  let changed = false;
+  d.query = async (sql, ...args) => {
+    if (sql.startsWith('SHOW SESSION VARIABLES') && sql.includes('innodb_lock_wait_timeout')) {
+      return { rows: [['innodb_lock_wait_timeout', '50'], ['lock_wait_timeout', '5']] };
+    }
+    if (sql === 'SET SESSION innodb_lock_wait_timeout = 50') changed = true;
+    return query(sql, ...args);
+  };
+  const edit = { sql: 'INSERT INTO items (id, value) VALUES (?, ?)', params: [1, 2] };
+  const verify = () => { if (changed) throw new Error('Production setting changed'); };
+  await assert.rejects(applyEdits(d, [edit], undefined, mysqlApplyTarget, false, verify), /Production setting changed/);
+  assert.ok(queries.includes(edit.sql));
+  assert.ok(queries.some(sql => sql.startsWith('ROLLBACK')));
+  assert.ok(!queries.some(sql => sql.startsWith('COMMIT')));
 });

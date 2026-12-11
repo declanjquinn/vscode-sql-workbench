@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
-import { MySQL, PostgreSQL, type SQLDialect } from '@codemirror/lang-sql';
+import { MariaSQL, MySQL, PostgreSQL, type SQLDialect } from '@codemirror/lang-sql';
 import { EditorState } from '@codemirror/state';
 import { columnCompletion, tableCompletion, type TableReference } from './column-completion.ts';
 
@@ -163,4 +163,21 @@ test('does not complete names inside strings or comments', async () => {
     assert.equal((await complete(doc, { explicit: true })).result, null, doc);
   }
   assert.equal((await completeTables("select * from user where name = 'from us")).result, null);
+});
+
+test('does not complete names after a backslash, where the server may still be inside a string or comment', async () => {
+  tables.t = ["sta' OR 1=1 -- x", 'note'];
+  try {
+    for (const dialect of [MySQL, MariaSQL]) {
+      // lang-sql ends 'O\' at the backslash; the server reads it as one string, so LIKE '%sta is still string content.
+      const doc = "DELETE FROM t WHERE name = 'O\\'Brien' AND note LIKE '%sta%';";
+      assert.equal((await complete(doc, { pos: doc.indexOf("sta%'") + 3, dialect })).result, null);
+      // The server's line comment, which lang-sql reads as code.
+      assert.equal((await complete("SELECT * FROM t WHERE '\\'' -- ' AND no", { dialect })).result, null);
+    }
+    assert.ok((await complete("SELECT * FROM t WHERE note = 'O''Brien' AND no")).labels?.includes('note'));
+    assert.ok((await complete("SELECT * FROM t WHERE note = E'O\\'Brien' AND no", { dialect: PostgreSQL })).labels?.includes('note'));
+  } finally {
+    delete tables.t;
+  }
 });

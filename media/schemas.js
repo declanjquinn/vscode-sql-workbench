@@ -260,8 +260,9 @@
   });
 
   addConnection.addEventListener('click', () => vscode.postMessage({ type: 'add' }));
-  window.addEventListener('message', ({ data }) => {
-    if (data?.type === 'rows') render(data);
+  window.addEventListener('message', ({ data, origin }) => {
+    // VS Code relays host messages from the webview shell frame, which shares this frame's origin; other frames do not.
+    if (origin === window.origin && data?.type === 'rows') render(data);
   });
   vscode.postMessage({ type: 'ready' });
 })();

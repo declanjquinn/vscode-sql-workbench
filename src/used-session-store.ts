@@ -57,6 +57,8 @@ export class UsedSessionStore {
   private preferredOwner?: string;
   private initialized = false;
   private readonly recorded = new Set<string>();
+  /** Owners whose evidence this reader imported or reported. Only these may be chosen for a new acknowledgement. */
+  private readonly reported = new Set<string>();
   private unverifiedNamespace: boolean;
   private needsReview = false;
   get recoveryNeedsReview() { return this.needsReview; }
@@ -83,6 +85,7 @@ export class UsedSessionStore {
       const directory = join(this.root, name);
       const state = this.readOwnerState(directory, name === 'legacy');
       if (!state || state === 'active') continue;
+      this.reported.add(directory);
       for (const file of this.recoveryFiles(directory)) {
         const kind = markerPattern.exec(file)?.[1] as Kind | undefined;
         if (!kind) continue;
@@ -144,7 +147,11 @@ export class UsedSessionStore {
 
   hasUnreadableSession(kind: keyof UsedSessions, value: string) {
     const file = markerName(kind, value);
-    return this.needsReview && !this.acknowledgedUnreadable.has(file) && this.refresh(file).some(marker => marker.unreadable);
+    if (!this.needsReview || this.acknowledgedUnreadable.has(file)) return false;
+    const unreadable = this.refresh(file).filter(marker => marker.unreadable);
+    // The caller reports this evidence, so this reader may acknowledge its owners.
+    for (const marker of unreadable) this.reported.add(dirname(marker.path));
+    return unreadable.length > 0;
   }
 
   private readOwnerState(directory: string, legacy: boolean) {
@@ -300,6 +307,7 @@ export class UsedSessionStore {
         !this.acknowledgedBindings.has(this.bindingKey(dirname(marker.path), file)));
     }
     if (!pending) return false;
+    this.reported.add(dirname(pending.path));
     this.acknowledgedOwners.set(file, dirname(pending.path));
     return true;
   }
@@ -365,10 +373,12 @@ export class UsedSessionStore {
     const existing = this.acknowledgedOwners.get(file);
     if (existing !== undefined && (this.localAcknowledgementOwners.has(file) || markers.some(candidate => dirname(candidate.path) === existing &&
       !this.acknowledgedBindings.has(this.bindingKey(existing, file))))) return existing;
-    const marker = (this.preferredOwner && markers.find(candidate => candidate.removable && dirname(candidate.path) === this.preferredOwner &&
+    // A live loss must not consume a sibling's evidence that this reader never imported or reported.
+    const candidates = markers.filter(candidate => this.reported.has(dirname(candidate.path)));
+    const marker = (this.preferredOwner && candidates.find(candidate => candidate.removable && dirname(candidate.path) === this.preferredOwner &&
       !this.acknowledgedBindings.has(this.bindingKey(this.preferredOwner, file)))) ??
-      markers.find(candidate => candidate.removable && !this.acknowledgedBindings.has(this.bindingKey(dirname(candidate.path), file))) ??
-      markers.find(candidate => !this.acknowledgedBindings.has(this.bindingKey(dirname(candidate.path), file))) ?? this.recovered.get(file)?.[0];
+      candidates.find(candidate => candidate.removable && !this.acknowledgedBindings.has(this.bindingKey(dirname(candidate.path), file))) ??
+      candidates.find(candidate => !this.acknowledgedBindings.has(this.bindingKey(dirname(candidate.path), file))) ?? candidates[0];
     if (!marker) return;
     const owner = dirname(marker.path);
     this.acknowledgedOwners.set(file, owner);

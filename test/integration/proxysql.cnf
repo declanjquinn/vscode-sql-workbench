@@ -1,0 +1,15 @@
+datadir="/var/lib/proxysql"
+admin_variables = { mysql_ifaces="127.0.0.1:6032" }
+mysql_variables = {
+  threads=2
+  interfaces="0.0.0.0:6033"
+  have_ssl=true
+  monitor_enabled=false
+  multiplexing=true
+}
+mysql_servers = (
+  { address="mysql", port=3306, hostgroup=0, use_ssl=1 }
+)
+mysql_users = (
+  { username="fixture_readonly", password="dbclient-fixture-readonly", default_hostgroup=0, default_schema="shop", use_ssl=1 }
+)

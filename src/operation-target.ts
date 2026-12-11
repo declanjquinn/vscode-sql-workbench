@@ -1,7 +1,9 @@
 import type { ConnConfig, Result } from './drivers.ts';
+import { lstatSync, statSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { dirname } from 'node:path';
 import { ConnectionActionError } from './connection-error.ts';
-import { endsPostgresTransaction, requiresProductionConfirmation } from './sql.ts';
+import { endsPostgresTransaction, mysqlReportingStatement, requiresProductionConfirmation } from './sql.ts';
 
 // A doubled leading separator can designate a remote UNC resource on Windows.
 export const localEndpoint = (host: string) => /^\/(?![\\/])/.test(host) || /^localhost$/i.test(host) ||
@@ -45,12 +47,48 @@ export function requireApprovedTransport(cfg: Pick<ConnConfig, 'host' | 'ssl' | 
   }
 }
 
+type SocketConfig = Pick<ConnConfig, 'engine' | 'host' | 'port' | 'ssl' | 'production' | 'socketOwner'>;
+export const socketOwnerApproval = (cfg: SocketConfig, uid: number) => JSON.stringify(['socket-owner', uid, cfg.engine, cfg.host, cfg.port]);
+export const trustedSocketOwner = (cfg: SocketConfig, uid: number) =>
+  uid === 0 || uid === process.getuid?.() || cfg.socketOwner === socketOwnerApproval(cfg, uid);
+
+/** A passwordless production socket without TLS is identified only by who can bind its path. Returns that owner's uid. */
+export function productionSocketOwner(cfg: SocketConfig): number | undefined {
+  if (!cfg.production || !unixSocket(cfg.host) || effectiveSsl(cfg) || process.platform === 'win32') return;
+  const path = cfg.engine === 'postgres' ? `${cfg.host}/.s.PGSQL.${cfg.port}` : cfg.host;
+  const socket = lstatSync(path);
+  if (!socket.isSocket()) throw new ConnectionActionError(`${path} is not a socket. A production socket path must name the server's socket itself, not a link or file.`);
+  // shortcut: checks the socket's own directory, not its ancestors; extend if a profile points through a shared directory tree.
+  const dir = statSync(dirname(path));
+  if ((dir.mode & 0o002 && !(dir.mode & 0o1000)) || ![0, process.getuid?.(), socket.uid].includes(dir.uid)) {
+    throw new ConnectionActionError(`Another account can replace the production socket in ${dirname(path)}. Use a socket in a directory that only root, you or the server account can change.`);
+  }
+  return socket.uid;
+}
+
+export function requireTrustedSocket(cfg: SocketConfig) {
+  const uid = productionSocketOwner(cfg);
+  if (uid !== undefined && !trustedSocketOwner(cfg, uid)) {
+    throw new ConnectionActionError(`This production socket belongs to uid ${uid}, which is not approved for this connection. If that account runs the database server, open Edit Connection, choose Production again and approve it.`);
+  }
+}
+
 export const credentialTarget = (cfg: ConnConfig) =>
   JSON.stringify([cfg.engine, cfg.host, cfg.port, cfg.user, effectiveSsl(cfg), cfg.ca,
     ...(cfg.caFingerprint ? [cfg.caFingerprint] : []),
     ...(effectiveSsl(cfg) && cfg.tlsServerName?.trim() ? [{ tlsServerName: cfg.tlsServerName.trim() }] : [])]);
 
 export const endpointTarget = (cfg: ConnConfig) => JSON.stringify([credentialTarget(cfg), cfg.database]);
+// Legacy profiles have no approval. A changed login, TLS identity or database must never inherit it.
+export const mysqlWriteApproval = (cfg: ConnConfig) => JSON.stringify(['confirmed-mysql-writes', endpointTarget(cfg)]);
+export const mysqlProductionAccess = (cfg: ConnConfig) => cfg.engine === 'mysql' && cfg.production
+  ? cfg.mysqlWriteApproval === mysqlWriteApproval(cfg) ? 'write' : 'read' : undefined;
+export const mysqlReadOnlyMessage = 'This production MySQL profile is read-only. Use a reporting query, or explicitly allow confirmed writes in Edit Connection on a verified direct or session-pinned route.';
+export function requireMySqlUserStatement(cfg: ConnConfig, sql: string) {
+  if (mysqlProductionAccess(cfg) === 'read' && !mysqlReportingStatement(sql)) {
+    throw new ConnectionActionError(mysqlReadOnlyMessage);
+  }
+}
 export const mysqlCancellationApproval = (cfg: ConnConfig) => JSON.stringify(['session-bound-cancellation', endpointTarget(cfg)]);
 export const hasMySqlCancellationRoute = (cfg: ConnConfig) =>
   (cfg.engine === 'mysql' || cfg.engine === 'mariadb') && cfg.mysqlCancellationRoute === mysqlCancellationApproval(cfg);
@@ -87,7 +125,8 @@ export const connectionTarget = (cfg: ConnConfig) => hasPostgresSessionAffinity(
   ? JSON.stringify([credentialTarget(cfg), cfg.database, true]) : endpointTarget(cfg);
 // Changing a MySQL cancellation route retires live sessions while preserving saved query bindings.
 export const sameTarget = (a: ConnConfig, b: ConnConfig) =>
-  connectionTarget(a) === connectionTarget(b) && hasMySqlCancellationRoute(a) === hasMySqlCancellationRoute(b);
+  connectionTarget(a) === connectionTarget(b) && hasMySqlCancellationRoute(a) === hasMySqlCancellationRoute(b) &&
+  mysqlProductionAccess(a) === mysqlProductionAccess(b);
 export const sameRetainedTarget = (a: ConnConfig, b: ConnConfig) =>
   sameTarget(a, b) && a.targetRevision === b.targetRevision && a.passwordKey === b.passwordKey;
 export const matchesQueryBinding = (cfg: ConnConfig, fingerprint: string) =>
@@ -108,14 +147,16 @@ export const displaySql = (sql: string) => sql.replace(/\\(?=u\{)|\](?=\()|\r(?!
 export const displayLabel = (name: string) => displayName(name).replaceAll('$(', '\\$(');
 
 export function targetLabel(cfg: ConnConfig, schema?: string, context: 'result' | 'statement' | 'transaction' | 'session' | 'database' = 'result', database?: string,
-  approval?: { role?: string }): string {
+  approval?: { role?: string; loginRoles?: string }): string {
   const host = cfg.host.includes(':') && !cfg.host.startsWith('/') ? `[${displayName(cfg.host)}]` : displayName(cfg.host);
   const parts = [cfg.production ? 'Production' : 'Connection', displayName(cfg.name), `${host}:${cfg.port}`];
+  if (mysqlProductionAccess(cfg) === 'read') parts.push('Read-only');
   if (effectiveSsl(cfg) && cfg.tlsServerName) parts.push(`TLS certificate ${displayName(cfg.tlsServerName)}`);
   if (approval) {
     parts.push(`Configured login ${displayName(cfg.user)}`);
     if (approval.role) parts.push(`${cfg.engine === 'postgres' ? 'Effective role' : 'Effective account'} ${displayName(approval.role)}`);
     else if (cfg.engine !== 'postgres') parts.push('Effective account unverified');
+    if (approval.loginRoles) parts.push(`Roles at login ${displayName(approval.loginRoles)}`);
   }
   if (cfg.engine === 'postgres') {
     const configured = cfg.database || cfg.user;
@@ -129,7 +170,7 @@ export function targetLabel(cfg: ConnConfig, schema?: string, context: 'result' 
   return parts.join(' · ') + (context === 'statement' ? ' (session default)' : '');
 }
 
-export function commandMessage(result: Result): string {
+export function commandMessage(result: Pick<Result, 'affected' | 'changed' | 'command'>): string {
   if (result.affected === undefined) return result.command || 'OK';
   const rows = result.changed === undefined ? 'affected' : `matched, ${result.changed} changed`;
   return `${result.command ? result.command + ' · ' : ''}${result.affected} row(s) ${rows}`;

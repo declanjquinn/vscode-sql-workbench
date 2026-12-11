@@ -149,6 +149,11 @@ function splitWithQuoteMode(sql: string, dialect: Dialect, quoteMode: QuoteMode,
     NEXT_WORD.lastIndex = at;
     return NEXT_WORD.exec(sql)?.[1].toLowerCase();
   };
+  // Walk back over the blank run only: rescanning the whole line at each statement start made long lines quadratic.
+  const lineBlankBefore = (at: number) => {
+    while (at > 0 && sql[at - 1] !== '\n' && /\s/.test(sql[at - 1])) at--;
+    return !at || sql[at - 1] === '\n';
+  };
   while (i < n) {
     const c = sql[i];
     if (sql.startsWith(delimiter, i) && ((!depth && !parentheses) || delimiter !== ';')) {
@@ -157,7 +162,7 @@ function splitWithQuoteMode(sql: string, dialect: Dialect, quoteMode: QuoteMode,
       continue;
     }
     // The mysql client's DELIMITER command, alone on its line, changes what ends a statement.
-    if (my && codeStart === undefined && /^delimiter[ \t]/i.test(sql.slice(i, i + 10)) && !sql.slice(sql.lastIndexOf('\n', i - 1) + 1, i).trim()) {
+    if (my && codeStart === undefined && /^delimiter[ \t]/i.test(sql.slice(i, i + 10)) && lineBlankBefore(i)) {
       const e = sql.indexOf('\n', i), lineEnd = e < 0 ? n : e;
       const next = /^delimiter[ \t]+(\S+)/i.exec(sql.slice(i, lineEnd))?.[1];
       if (next) {
@@ -490,6 +495,8 @@ function lexSql(sql: string, dialect: Dialect, quoteMode: QuoteMode = defaultQuo
       DOLLAR.lastIndex = i;
       const tag = DOLLAR.exec(sql)?.[0];
       if (tag) {
+        // The driver sends a lone surrogate as U+FFFD, so tags that differ only there can close each other on the server.
+        if (/[\p{Cs}\uFFFD]/u.test(tag)) uncertain = true;
         const e = sql.indexOf(tag, i + tag.length);
         if (e < 0) { uncertain = true; push('literal', sql.slice(i)); i = sql.length; }
         else { push('literal', sql.slice(i, e + tag.length)); i = e + tag.length; }
@@ -509,6 +516,8 @@ function lexSql(sql: string, dialect: Dialect, quoteMode: QuoteMode = defaultQuo
       const m = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(sql.slice(i));
       if (m) { push('number', m[0]); i += m[0].length; continue; }
     }
+    // MariaDB's MSSQL mode quotes a name in brackets (see bracketNameEnd), where a quote or comment opener is just a character.
+    if (my && c === '[') uncertain = true;
     push('symbol', c);
     i++;
   }
@@ -552,29 +561,40 @@ function hasMultipleStatements(tokens: SqlToken[]): boolean {
 const dataChange = new Set(['insert', 'update', 'delete', 'merge']);
 const mysqlWrite = new Set([...dataChange, 'replace']);
 
-/** A failed MySQL-family write may leave changes in a nontransactional table or trigger. */
+// MariaDB's SET STATEMENT var = value [, ...] FOR <statement> runs <statement>.
+function setStatementBody(tokens: SqlToken[]): SqlToken[] {
+  if (lower(tokens[0]) !== 'set' || lower(tokens[1]) !== 'statement') return tokens;
+  let depth = 0;
+  for (let i = 2; i < tokens.length; i++) {
+    if (isSymbol(tokens[i], '(')) depth++;
+    else if (isSymbol(tokens[i], ')')) depth--;
+    else if (!depth && lower(tokens[i]) === 'for') return setStatementBody(tokens.slice(i + 1));
+  }
+  return tokens;
+}
+
+// The statement the server runs: SET STATEMENT's body, or the DML under ANALYZE or EXPLAIN ANALYZE [FORMAT = x]. ANALYZE TABLE is unchanged.
+function innerStatement(tokens: SqlToken[]): SqlToken[] {
+  tokens = setStatementBody(tokens);
+  let i = lower(tokens[0]) === 'analyze' ? 1 : lower(tokens[0]) === 'explain' && ['analyze', 'analyse'].includes(lower(tokens[1])) ? 2 : 0;
+  if (i && lower(tokens[i]) === 'format' && isSymbol(tokens[i + 1], '=')) i += 3;
+  return i && ['select', 'with', 'insert', 'replace', 'update', 'delete'].includes(lower(tokens[i])) ? tokens.slice(i) : tokens;
+}
+
+/** A failed MySQL-family statement can leave nontransactional changes, including through a view or function. */
 export function mayWriteNontransactionally(sql: string, dialect: Dialect): boolean {
   if (dialect === 'postgres') return false;
-  const { tokens, uncertain, executable } = lexSql(sql, dialect);
-  if (uncertain || executable || hasMultipleStatements(tokens)) return true;
+  const lexed = lexSql(sql, dialect);
+  if (lexed.uncertain || lexed.executable || hasMultipleStatements(lexed.tokens)) return true;
+  const tokens = innerStatement(lexed.tokens);
   const first = tokens[0];
+  if (isSymbol(first, '(')) return true; // Parenthesized query expression.
   if (first?.kind !== 'word') return false;
-  const load = (i: number) => ['data', 'xml'].includes(lower(tokens[i + 1]));
-  if (first.lower === 'with') {
-    // WITH may precede a write. Skip the CTE definitions to find the main statement.
-    let depth = 0;
-    for (let i = 1; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (isSymbol(token, '(')) depth++;
-      else if (isSymbol(token, ')')) depth--;
-      else if (!depth && token.kind === 'word') {
-        if (token.lower === 'select') return false;
-        if (mysqlWrite.has(token.lower) || token.lower === 'load' && load(i)) return true;
-      }
-    }
-    return true;
+  // WITH can introduce either a write or a view read. Use the same conservative rule as the production prompt.
+  if (['select', 'with', 'table', 'values', 'show'].includes(first.lower)) {
+    return !isInspection(lexed, dialect);
   }
-  return mysqlWrite.has(first.lower) || first.lower === 'load' && load(0);
+  return mysqlWrite.has(first.lower) || first.lower === 'load' && ['data', 'xml'].includes(lower(tokens[1]));
 }
 
 /** Diagnostic reads and standalone rollback remain available during recovery. */
@@ -596,9 +616,21 @@ function selectShape({ tokens, executable, uncertain }: LexedSql): boolean {
 /** Recognizes the SELECT forms understood by the safety lexer. */
 export const isSelect = (stmt: string, dialect: Dialect) => selectShape(lexSql(stmt, dialect));
 
-/** Statements that look read-only to the lexer, before engine-specific confirmation rules. */
-export const readsOnly = (stmt: string, dialect: Dialect): boolean => {
-  const lexed = lexSql(stmt, dialect);
+/** Lexical read shape only. A relation can be a view that invokes a function with side effects. */
+export const readsOnly = (stmt: string, dialect: Dialect): boolean => readShape(lexSql(stmt, dialect), dialect);
+
+/** The session also runs with TRANSACTION READ ONLY. Allow expressions such as COUNT(*)
+ * while leaving ambiguous SQL, transaction changes and locking reads out of reporting. */
+export function mysqlReportingStatement(sql: string): boolean {
+  const lexed = lexSql(sql, 'mysql');
+  const { tokens } = lexed;
+  if (lexed.uncertain || lexed.executable || hasMultipleStatements(tokens)) return false;
+  if (lower(tokens[0]) === 'rollback') return mysqlRecoveryStatement(sql, 'mysql') === 'rollback';
+  if (lower(tokens[0]) !== 'select' && lower(tokens[0]) !== 'with') return readShape(lexed, 'mysql');
+  return selectShape(lexed) && !hasLockingClause(tokens) && !tokens.some(t => isSymbol(t, ':'));
+}
+
+function readShape(lexed: LexedSql, dialect: Dialect): boolean {
   if (lexed.uncertain || lexed.executable || hasMultipleStatements(lexed.tokens) || hasUnknownFunctionCall(lexed.tokens) || hasLockingClause(lexed.tokens)) return false;
   // An Oracle-mode MariaDB sequence can advance without a function call, even on a profile labeled MySQL.
   if (dialect !== 'postgres' && lexed.tokens.some((token, i) => token.kind === 'symbol' && token.text === '.' &&
@@ -607,23 +639,27 @@ export const readsOnly = (stmt: string, dialect: Dialect): boolean => {
   if (dialect !== 'postgres' && lexed.tokens.some(token => isSymbol(token, ':'))) return false;
   const first = lexed.tokens[0];
   return selectShape(lexed) || (first?.kind === 'word' && (first.lower === 'show' || first.lower === 'use'));
-};
+}
 
 /** Relations can invoke code through views. PostgreSQL casts and operators can as well. */
-export function requiresProductionConfirmation(sql: string, dialect: Dialect): boolean {
-  if (!readsOnly(sql, dialect)) return true;
-  const { tokens } = lexSql(sql, dialect);
-  if (lower(tokens[0]) === 'show' || (dialect !== 'postgres' && lower(tokens[0]) === 'use')) return false;
-  if (lower(tokens[0]) !== 'select') return true;
-  if (isSymbol(tokens.at(-1), ';')) tokens.pop();
-  for (let i = 1; i < tokens.length; i++) {
+function isInspection(lexed: LexedSql, dialect: Dialect): boolean {
+  if (!readShape(lexed, dialect)) return false;
+  const { tokens } = lexed;
+  if (lower(tokens[0]) === 'show' || (dialect !== 'postgres' && lower(tokens[0]) === 'use')) return true;
+  if (lower(tokens[0]) !== 'select') return false;
+  const end = tokens.length - (isSymbol(tokens.at(-1), ';') ? 1 : 0);
+  for (let i = 1; i < end; i++) {
     const value = tokens[i];
-    if (value.kind !== 'number' && value.kind !== 'literal' && !['true', 'false', 'null'].includes(lower(value))) return true;
+    if (value.kind !== 'number' && value.kind !== 'literal' && !['true', 'false', 'null'].includes(lower(value))) return false;
     if (lower(tokens[i + 1]) === 'as' && identifier(tokens[i + 2])) i += 2;
-    if (++i === tokens.length) return false;
-    if (!isSymbol(tokens[i], ',')) return true;
+    if (++i === end) return true;
+    if (!isSymbol(tokens[i], ',')) return false;
   }
-  return true;
+  return false;
+}
+
+export function requiresProductionConfirmation(sql: string, dialect: Dialect): boolean {
+  return !isInspection(lexSql(sql, dialect), dialect);
 }
 
 const clauseWords = new Set([
@@ -772,9 +808,11 @@ export function commitsTransaction(sql: string, dialect: Dialect): boolean {
 /** A production warning for operations that may commit work already pending on a MySQL-family session. */
 export function mayImplicitlyCommit(sql: string, dialect: Dialect): boolean {
   if (dialect === 'postgres') return false;
-  const { tokens, executable, uncertain } = lexSql(sql, dialect);
-  if (executable || uncertain) return true;
-  if (isSymbol(tokens.at(-1), ';')) tokens.pop();
+  const lexed = lexSql(sql, dialect);
+  if (lexed.executable || lexed.uncertain) return true;
+  if (isSymbol(lexed.tokens.at(-1), ';')) lexed.tokens.pop();
+  // Only SET STATEMENT is unwrapped: every ANALYZE keeps its conservative answer.
+  const tokens = setStatementBody(lexed.tokens);
   const first = lower(tokens[0]), second = lower(tokens[1]), third = lower(tokens[2]);
   if (first === 'create' || first === 'drop') {
     const object = first === 'create' && second === 'or' && third === 'replace' ? 3 : 1;
@@ -812,16 +850,19 @@ export function mayImplicitlyCommit(sql: string, dialect: Dialect): boolean {
 
 /** Why a statement can change every row or remove an object, or undefined. SQL the lexer cannot fully check is flagged on any such word. */
 export function highRiskReason(sql: string, dialect: Dialect): string | undefined {
-  const { tokens, uncertain, executable } = lexSql(sql, dialect);
-  if (uncertain || executable || hasMultipleStatements(tokens)) {
-    return /\b(?:update|delete|truncate|drop)\b/i.test(sql) ? 'This SQL could not be fully checked and may run UPDATE, DELETE, TRUNCATE or DROP.' : undefined;
+  const lexed = lexSql(sql, dialect);
+  if (lexed.uncertain || lexed.executable || hasMultipleStatements(lexed.tokens)) {
+    // The server runs the text right after a versioned comment's digits (/*!50000DROP ...), where \b sees no boundary.
+    return /\b(?:update|delete|truncate|drop)\b/i.test(sql.replace(/\/\*M?!\d*/g, ' ')) ? 'This SQL could not be fully checked and may run UPDATE, DELETE, TRUNCATE or DROP.' : undefined;
   }
+  const tokens = innerStatement(lexed.tokens);
   const word = (t: SqlToken | undefined) => t?.kind === 'word' ? t.lower : '';
   if (word(tokens[0]) === 'truncate') return 'TRUNCATE deletes every row.';
   // A MySQL or MariaDB temporary object belongs to this session alone.
   if (word(tokens[0]) === 'drop' && word(tokens[1]) !== 'temporary') return 'DROP permanently removes database objects and any data in them.';
-  // shortcut: UPDATE and DELETE count only at the start of the statement or a parenthesized query, or after EXPLAIN ANALYZE;
-  // SQL run by CALL, DO, EXECUTE, functions or triggers is not inspected. Upgrade to a parser if those need this guard.
+  // shortcut: UPDATE and DELETE count only at the start of the statement (after a SET STATEMENT ... FOR or (EXPLAIN) ANALYZE
+  // [FORMAT = x] prefix) or a parenthesized query; SQL run by CALL, DO, EXECUTE, functions or triggers is not inspected.
+  // Upgrade to a parser if those need this guard.
   for (let i = 0; i < tokens.length; i++) {
     const verb = word(tokens[i]), prev = tokens[i - 1];
     if (verb !== 'update' && verb !== 'delete') continue;
@@ -943,5 +984,8 @@ const csvCell = (v: string | null) => {
   v = formulaGuard(v).split(/(?<=[;\t])/).map((part, i) => i ? formulaGuard(part) : part).join('');
   return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 };
-export const toCsv = (rows: unknown[][]): string => rows.map(row => row.map(value =>
-  csvCell(Buffer.isBuffer(value) ? '0x' + value.toString('hex') : show(value))).join(',')).join('\r\n');
+export const toCsv = (rows: unknown[][]): string => rows.map((row, r) => row.map((value, c) => {
+  const cell = csvCell(Buffer.isBuffer(value) ? '0x' + value.toString('hex') : show(value));
+  // Excel reads a file that starts with sep= as choosing the delimiter, which the guard above would not split on.
+  return !r && !c && /^sep=/i.test(cell) ? `"${cell}"` : cell;
+}).join(',')).join('\r\n');

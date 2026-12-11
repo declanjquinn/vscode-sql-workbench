@@ -10,7 +10,7 @@ const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { credentialTarget, hasMySqlCancellationChoice, mysqlCloseOnStopChoice } = require('../src/operation-target.ts');
+const { credentialTarget, hasMySqlCancellationChoice, mysqlCloseOnStopChoice, mysqlProductionAccess, mysqlWriteApproval } = require('../src/operation-target.ts');
 const { trustStorage } = require('./trusted-storage.cjs');
 
 const opens = [];
@@ -37,11 +37,15 @@ const vscodeFixture = `data:text/javascript,${encodeURIComponent(`
   state.vscode = { env, UIKind };
   export const workspace = { getConfiguration: section => ({ get: key => state.settings?.[section + '.' + key] }) };
   export const window = {
-    showQuickPick: async items => {
-      const label = state.picks.shift();
+    showQuickPick: async (items, options) => {
+      const pick = state.picks.shift();
+      const label = typeof pick === 'function' ? pick(options, items) : pick;
       return label === 'accept default' ? items[0] : items.find(item => item.label === label);
     },
-    showInputBox: async () => state.inputs.shift(),
+    showInputBox: async options => {
+      const answer = state.inputs.shift();
+      return typeof answer === 'function' ? answer(options) : answer;
+    },
     showErrorMessage: async message => { state.errors?.push(message); },
     showWarningMessage: async message => { state.warnings?.push(message); },
   };
@@ -183,13 +187,49 @@ test('new connections default to Production and preselect TLS for TCP endpoints'
   const state = globalThis.__dbClientConnectionsTest;
   for (const [host, ssl] of [['db.example', true], ['127.0.0.1', true], ['localhost', true], ['/tmp/mysql.sock', false]]) {
     state.picks = ['MySQL', 'accept default', 'accept default', 'accept default'];
-    state.inputs = ['Reporting', host, '3306', 'reader', 'reports', ...(['127.0.0.1', 'localhost'].includes(host) ? ['', ''] : [''])];
+    state.inputs = ['Reporting', host, '3306', 'reader', 'reports', ...(ssl ? [host === '127.0.0.1' ? 'localhost' : ''] : []), ''];
     const { cfg } = await promptConnection();
     assert.equal(cfg.production, true, host);
+    assert.equal(mysqlProductionAccess(cfg), 'read');
     assert.equal(cfg.ssl, ssl, host);
     // The wizard asked what Stop does; accepting its first answer records that choice, never the KILL route.
     assert.equal(cfg.mysqlCancellationRoute, mysqlCloseOnStopChoice(cfg));
   }
+});
+
+test('MySQL writes require a separate explicit production choice and a functioning session check', async () => {
+  const { Connections, promptConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  state.picks = ['MySQL', 'accept default', 'accept default', 'Yes, allow confirmed writes'];
+  state.inputs = ['Reporting', 'db.example', '3306', 'reader', 'reports', '', ''];
+  const { cfg } = await promptConnection();
+  assert.equal(mysqlProductionAccess(cfg), 'write');
+  const conns = new Connections(context(cfg));
+  state.schemaForConfirmation = () => { throw new Error('missing attributes'); };
+  try {
+    await assert.rejects(conns.test(cfg, 'fixture', cfg), /require a verified MySQL session/);
+  } finally {
+    state.schemaForConfirmation = undefined;
+    await conns.dispose();
+  }
+});
+
+test('a production MySQL write approval on unverified storage expires after reload', async () => {
+  const { Connections } = await imported;
+  const cfg = config({ id: 'mysql-visible-only', engine: 'mysql', port: 3306, ssl: true, production: true });
+  cfg.mysqlWriteApproval = mysqlWriteApproval(cfg);
+  const ctx = context(cfg);
+  Object.assign(ctx.globalStorageUri, { scheme: 'remote-test', authority: 'fixture' });
+  const current = new Connections(ctx);
+  try {
+    assert.equal(mysqlProductionAccess(current.list()[0]), 'read');
+    await current.save(cfg, undefined, cfg, 'secret');
+    assert.equal(mysqlProductionAccess(current.list()[0]), 'write');
+    const afterRestart = new Connections(ctx);
+    try {
+      assert.equal(mysqlProductionAccess(afterRestart.list()[0]), 'read');
+    } finally { await afterRestart.dispose(); }
+  } finally { await current.dispose(); }
 });
 
 test('Retry asks what Stop does for a MySQL profile with no recorded choice, and the saved choice follows its endpoint', async () => {
@@ -219,6 +259,114 @@ test('local TLS connections can bind a forwarded certificate hostname', async ()
   assert.equal(cfg.ssl, true);
   assert.equal(cfg.tlsServerName, 'db.example');
   assert.equal(cfg.production, true);
+});
+
+test('a remote IP can use a certificate DNS name and shows both identities before asking for a password', async () => {
+  const { promptConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  for (const engine of ['MySQL', 'MariaDB', 'PostgreSQL']) {
+    state.picks = [engine, 'Yes', 'accept default', 'Yes'];
+    state.inputs = ['Forwarded', '192.0.2.4', '4400', 'reader', 'reports', options => {
+      assert.match(options.prompt, /TLS certificate hostname for 192\.0\.2\.4:4400/);
+      if (engine === 'PostgreSQL') assert.equal(options.validateInput(''), undefined, 'PostgreSQL supports IP certificates');
+      else {
+        assert.match(options.validateInput(''), /DNS name/);
+        assert.match(options.validateInput('192.0.2.4'), /DNS name/);
+      }
+      assert.equal(options.validateInput('db.example'), undefined);
+      assert.match(options.validateInput('\u00a0db.example'), /whitespace/);
+      return 'db.example';
+    }, options => {
+      assert.equal(options.password, true);
+      assert.match(options.prompt, /192\.0\.2\.4:4400.*TLS certificate db\.example/);
+      return 'entered';
+    }];
+    const draft = await promptConnection();
+    assert.equal(draft.cfg.tlsServerName, 'db.example');
+    assert.equal(draft.password, 'entered');
+  }
+});
+
+test('editing a forwarded profile clears the certificate override for a different host, port or engine', async () => {
+  const { promptConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const old = config({ engine: 'mysql', host: 'localhost', port: 3306, ssl: true, tlsServerName: 'old.example' });
+  for (const [engine, host, port] of [
+    ['MySQL', 'new.example', 3306], ['MySQL', 'localhost', 4400], ['MariaDB', 'localhost', 3306],
+  ]) {
+    state.picks = [engine, 'Yes', 'accept default', 'Yes'];
+    state.inputs = [old.name, host, String(port), old.user, old.database, options => {
+      assert.equal(options.value, '');
+      assert.ok(options.prompt.includes('Leave empty to verify ' + host));
+      return '';
+    }, options => {
+      assert.ok(options.prompt.includes(host + ':' + port + ' · TLS certificate ' + host));
+      return 'entered';
+    }];
+    const draft = await promptConnection(old);
+    assert.equal(draft.cfg.tlsServerName, undefined);
+    assert.equal(draft.password, 'entered');
+    assert.equal(old.tlsServerName, 'old.example');
+  }
+});
+
+test('an unchanged TLS endpoint shows the existing certificate name before using a saved password', async () => {
+  const { promptConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const old = config({ host: 'proxy.example', ssl: true, tlsServerName: 'db.example' });
+  state.picks = ['PostgreSQL', 'Yes', 'accept default', options => {
+    assert.match(options.placeHolder, /proxy\.example:5432.*TLS certificate db\.example/);
+    return 'Keep Saved Password';
+  }, 'Yes'];
+  state.inputs = [old.name, old.host, String(old.port), old.user, old.database, options => {
+    assert.equal(options.value, 'db.example');
+    return options.value;
+  }];
+  const draft = await promptConnection(old);
+  assert.equal(draft.password, undefined);
+  assert.equal(draft.cfg.tlsServerName, old.tlsServerName);
+});
+
+test('retry cannot skip a fresh certificate choice or use credentials from an old address', async () => {
+  const { reviseConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const old = config({ host: 'localhost', ssl: true, tlsServerName: 'old.example' });
+  const draft = { cfg: { ...old }, password: 'old-password' };
+  state.picks = ['Use SSL', 'Yes', 'Host', 'Retry Connection', 'Retry Connection'];
+  state.inputs = ['old.example', 'proxy.example', undefined, undefined];
+  assert.equal(await reviseConnection(draft, old), false);
+  assert.deepEqual(state.inputs, []);
+  assert.equal(draft.cfg.tlsServerName, undefined);
+  assert.equal(draft.password, undefined);
+
+  state.picks = ['Password', (_, items) => {
+    assert.match(items[0].detail, /proxy\.example:5432.*TLS certificate db\.example/);
+    return 'Retry Connection';
+  }, 'Yes'];
+  state.inputs = [options => {
+    assert.equal(options.value, '');
+    return 'db.example';
+  }, options => {
+    assert.equal(options.value, '');
+    assert.match(options.prompt, /proxy\.example:5432.*TLS certificate db\.example/);
+    return 'entered';
+  }];
+  assert.equal(await reviseConnection(draft, old), true);
+  assert.equal(draft.cfg.tlsServerName, 'db.example');
+  assert.equal(draft.password, 'entered');
+});
+
+test('a certificate name change alone on Retry clears the password and renews Production consent', async () => {
+  const { reviseConnection } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const old = config({ host: 'proxy.example', ssl: true, tlsServerName: 'old.example' });
+  const draft = { cfg: { ...old }, password: 'old-password' };
+  state.picks = ['Retry Connection', 'accept default'];
+  state.inputs = ['db.example'];
+  assert.equal(await reviseConnection(draft, old), true);
+  assert.equal(draft.cfg.tlsServerName, 'db.example');
+  assert.equal(draft.cfg.production, true);
+  assert.equal(draft.password, undefined);
 });
 
 test('MySQL cancellation approval applies to the chosen endpoint and is cleared when it changes', async () => {
@@ -300,7 +448,7 @@ test('Edit Details clears Production consent for engine and SSL changes before R
     const cfg = config({ id, engine: 'mysql', production: false, ssl: id === 'retry-engine-target' });
     const draft = { cfg: { ...cfg }, password: 'old-password' };
     state.picks = picks;
-    state.inputs = id === 'retry-ssl-target' ? [''] : [];
+    state.inputs = id === 'retry-ssl-target' ? ['localhost'] : [''];
     assert.equal(await reviseConnection(draft, cfg), true);
     assert.equal(draft.cfg.engine, expected.engine);
     assert.equal(draft.cfg.ssl, expected.ssl);
@@ -318,6 +466,7 @@ test('error text keeps both ends of a long server error and leaves other text wh
 });
 
 test('name/production edits and an explicitly identical password retain the physical session', async () => {
+  const before = opens.length;
   const { Connections } = await imported;
   const { postgresIsolationApproval } = await import('../src/operation-target.ts');
   const cfg = config({ ssl: true });
@@ -330,8 +479,8 @@ test('name/production edits and an explicitly identical password retain the phys
   const edited = { ...cfg, name: 'Production', production: true };
   await conns.save(edited, 'secret', cfg, 'secret');
 
-  assert.equal(opens.length, 1);
-  assert.equal(opens[0].closed, false);
+  assert.equal(opens.length, before + 1);
+  assert.equal(original.closed, false);
   assert.equal(conns.defaults.get(cfg.id), 'shop');
   assert.equal(await conns.driver(edited), original);
   await conns.assertCurrentSession(edited, original);
@@ -555,7 +704,7 @@ test('Edit Connection defaults an unclassified remote profile to Production', as
   try {
     const state = globalThis.__dbClientConnectionsTest;
     state.picks = ['MySQL', 'Yes', 'accept default', 'accept default'];
-    state.inputs = [cfg.name, cfg.host, String(cfg.port), cfg.user, cfg.database, 'entered'];
+    state.inputs = [cfg.name, cfg.host, String(cfg.port), cfg.user, cfg.database, '', 'entered'];
     const old = conns.profileForEdit(cfg);
     const { cfg: draft, password } = await promptConnection(old);
     assert.equal(draft.production, true);
@@ -1079,9 +1228,50 @@ test('obsolete catalog work stops its metadata session and queued obsolete work 
     cancelled.abort();
     await assert.rejects(first, { name: 'AbortError' });
     await assert.rejects(second, { name: 'AbortError' });
-    assert.equal(driver.aborts, 1);
     assert.notEqual(await conns.withMetadata(cfg, async d => d), driver);
+    assert.equal(driver.aborts, 1);
   } finally { await conns.dispose(); }
+});
+
+test('superseded catalog work that finishes promptly keeps its metadata connection', async () => {
+  const { Connections } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  const cfg = config({ id: 'superseded-catalog' });
+  const conns = new Connections(context(cfg));
+  let release, finish;
+  try {
+    let opened;
+    const opening = new Promise(resolve => { opened = resolve; });
+    state.openWait = driver => {
+      if (driver.cfg.id !== cfg.id) return;
+      opened(driver);
+      return new Promise(resolve => { release = resolve; });
+    };
+    const first = new AbortController();
+    const firstRequest = conns.withMetadata(cfg, async () => assert.fail('superseded catalog work ran'), first.signal);
+    const driver = await opening;
+    first.abort();
+    await assert.rejects(firstRequest, { name: 'AbortError' });
+    delete state.openWait;
+    release();
+
+    let acquired;
+    const running = new Promise(resolve => { acquired = resolve; });
+    const second = new AbortController();
+    const secondRequest = conns.withMetadata(cfg, d => { acquired(d); return new Promise(resolve => { finish = resolve; }); }, second.signal);
+    assert.equal(await running, driver);
+    second.abort();
+    await assert.rejects(secondRequest, { name: 'AbortError' });
+    finish();
+    assert.equal(await conns.withMetadata(cfg, async d => d), driver);
+    assert.equal(driver.aborts, undefined);
+    assert.deepEqual(driver.queries, ['BEGIN READ ONLY', 'ROLLBACK', 'BEGIN READ ONLY', 'ROLLBACK']);
+  } finally {
+    delete state.openWait;
+    release?.();
+    finish?.();
+    await conns.dispose();
+  }
 });
 
 test('catalog work cannot dispatch after a profile retarget during setup', async () => {
@@ -1366,7 +1556,7 @@ test('a staged credential survives a failed cleanup and is retried after the hos
   }
 });
 
-test('an unverified profile save retains both credentials and grants approval only in the reviewing host', async () => {
+test('an unverified save retains both credentials until explicit deletion and grants approval only in the reviewing host', async () => {
   const { Connections } = await imported;
   const { mysqlCancellationApproval } = await import('../src/operation-target.ts');
   const cfg = config({ id: 'visible-only-profile', engine: 'mysql', port: 3306, ssl: true });
@@ -1407,12 +1597,189 @@ test('an unverified profile save retains both credentials and grants approval on
     const updated = one.list()[0];
     assert.equal(updated.production, true);
     assert.equal(updated.mysqlCancellationRoute, undefined);
+    const verified = new Set();
+    ctx.secrets.get = async key => {
+      assert.equal(ctx.secretValues.has(key), false, 'read back only after removing the credential');
+      verified.add(key);
+    };
     await one.remove(updated);
     assert.deepEqual(two.list(), []);
-    assert.ok(ctx.secretValues.has(credentialKey(old)) && ctx.secretValues.has(credentialKey(reviewed)));
+    assert.equal(ctx.secretValues.size, 0);
+    assert.ok(verified.has(credentialKey(old)) && verified.has(credentialKey(reviewed)));
+    assert.match(warnings.at(-1), /profile deletion on disk/i);
+    assert.doesNotMatch(warnings.at(-1), /previous credentials were retained/i);
   } finally {
     state.warnings = undefined;
     await Promise.all([one.dispose(), two.dispose()]);
+  }
+});
+
+test('deletion without directory sync covers historical, legacy and queued generations for just the retired profile', async t => {
+  const { Connections } = await imported;
+  const { ProfileStore } = await import('../src/profile-store.ts');
+  const { SecretCleanupStore } = await import('../src/secret-cleanup-store.ts');
+  const storage = mkdtempSync(join(tmpdir(), 'db-client-no-directory-sync-'));
+  trustStorage(storage, false);
+  const cfg = config({ id: 'no-sync' });
+  const ctx = context(cfg);
+  ctx.globalStorageUri.fsPath = storage;
+  const dir = join(storage, 'connection-profiles', createHash('sha256').update(cfg.id).digest('hex'));
+  const unsupported = [dir, join(storage, 'credential-cleanup')];
+  const open = fs.openSync;
+  const fault = t.mock.method(fs, 'openSync', (filename, flags, ...args) => {
+    if (flags === 'r' && unsupported.includes(filename)) throw Object.assign(new Error('directory sync unsupported'), { code: 'EINVAL' });
+    return open(filename, flags, ...args);
+  });
+  syncBuiltinESMExports();
+  let conns;
+  try {
+    const store = new ProfileStore(storage);
+    const cleanup = new SecretCleanupStore(storage);
+    const earlier = { ...cfg, profileRevision: 1, passwordKey: 'history' };
+    const latest = { ...cfg, profileRevision: 2, passwordKey: 'current' };
+    for (const c of [earlier, latest]) {
+      assert.equal(store.publish(c.id, c.profileRevision, c), 'visible-only');
+      ctx.secretValues.set(credentialKey(c), credential(c, 'fixture-rotation'));
+      ctx.secretValues.set(`dbClient.password.${c.id}.${c.passwordKey}`, 'legacy-value');
+    }
+    ctx.secretValues.set(`dbClient.password.${cfg.id}`, 'unversioned');
+    const queued = credentialKey({ ...cfg, passwordKey: 'queued' });
+    cleanup.enqueue(cfg.id, queued, 2, 'queued');
+    ctx.secretValues.set(queued, 'queued-value');
+    ctx.secretValues.set(`dbClient.password.${cfg.id}.queued`, 'legacy-value');
+    const unrelated = [`dbClient.credential.${cfg.id}.other.fixture`, `dbClient.password.${cfg.id}-other`, 'another-feature'];
+    for (const key of unrelated) ctx.secretValues.set(key, 'unrelated');
+    conns = new Connections(ctx);
+    assert.equal(await conns.retrySecretCleanup(), 0);
+    assert.ok(ctx.secretValues.has(queued), 'ordinary cleanup requires a confirmed successor');
+    await conns.remove(conns.list()[0]);
+    assert.deepEqual([...ctx.secretValues.keys()], unrelated);
+    assert.deepEqual(readdirSync(join(storage, 'credential-cleanup')), []);
+    assert.ok(persistedText(storage).every(text => !text.includes('fixture-rotation') && !text.includes('legacy-value')));
+  } finally {
+    await conns?.dispose();
+    fault.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(storage, { recursive: true, force: true });
+  }
+});
+
+test('failed and unverifiable removals warn and retry on activation even in unverified storage', async () => {
+  const { Connections } = await imported;
+  const state = globalThis.__dbClientConnectionsTest;
+  for (const fault of ['delete', 'silent', 'read']) {
+    const cfg = config({ id: `retirement-failure-${fault}` });
+    const ctx = context(cfg);
+    if (fault !== 'silent') ctx.globalStorageUri.scheme = 'remote-test';
+    const warnings = state.warnings = [];
+    const conns = new Connections(ctx);
+    const key = credentialKey(cfg);
+    const { get, delete: erase } = ctx.secrets;
+    ctx.secrets.delete = async k => {
+      if (k === key && fault === 'delete') throw new Error('vault unavailable');
+      if (k !== key || fault !== 'silent') await erase(k);
+    };
+    ctx.secrets.get = async k => {
+      if (k === key && fault === 'read') throw new Error('cannot verify');
+      return get(k);
+    };
+    let retry;
+    try {
+      await conns.remove(conns.list()[0]);
+      assert.deepEqual(conns.list(), []);
+      assert.equal(ctx.secretValues.has(key), fault !== 'read');
+      assert.match(warnings.at(-1), /could not verify removal.*rotate.*reload.*retry/i);
+      const ledger = join(ctx.globalStorageUri.fsPath, 'credential-cleanup');
+      assert.equal(readdirSync(ledger).length, 1, 'keep pending until absence is verified');
+      ctx.secrets.delete = erase;
+      ctx.secrets.get = get;
+      retry = new Connections(ctx);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(ctx.secretValues.size, 0);
+      assert.deepEqual(readdirSync(ledger), []);
+    } finally {
+      state.warnings = undefined;
+      await Promise.all([conns.dispose(), retry?.dispose()]);
+    }
+  }
+});
+
+test('a competing edit at the intended deletion revision cannot authorize credential retirement', async () => {
+  const { Connections } = await imported;
+  const cfg = config({ id: 'retirement-race' });
+  const ctx = context(cfg);
+  const deleting = new Connections(ctx), editing = new Connections(ctx);
+  const disconnect = deleting.disconnect.bind(deleting);
+  try {
+    const removed = [];
+    ctx.secrets.delete = async key => { removed.push(key); };
+    deleting.disconnect = async (...args) => {
+      await disconnect(...args);
+      await editing.save({ ...cfg, name: 'Concurrent edit' }, undefined, cfg, 'secret');
+    };
+    await assert.rejects(deleting.remove(cfg), /saved connection changed/i);
+    await deleting.retrySecretCleanup();
+    assert.deepEqual(removed, []);
+    assert.deepEqual(readdirSync(join(ctx.globalStorageUri.fsPath, 'credential-cleanup')), []);
+    assert.equal((await editing.driver(editing.list()[0])).password, 'secret');
+  } finally {
+    await Promise.all([deleting.dispose(), editing.dispose()]);
+  }
+});
+
+test('an unavailable cleanup journal leaves the profile and password available for a fresh deletion attempt', async () => {
+  const { Connections } = await imported;
+  const cfg = config({ id: 'retirement-storage-failure' });
+  const ctx = context(cfg);
+  const conns = new Connections(ctx);
+  const ledger = join(ctx.globalStorageUri.fsPath, 'credential-cleanup');
+  try {
+    mkdirSync(ctx.globalStorageUri.fsPath, { recursive: true });
+    writeFileSync(ledger, 'not a directory');
+    await assert.rejects(conns.remove(cfg), /not deleted.*retry delete connection.*rotate/i);
+    assert.deepEqual(conns.list(), [cfg]);
+    assert.equal(ctx.secretValues.get(credentialKey(cfg)), credential(cfg, 'secret'));
+    rmSync(ledger);
+    await conns.remove(cfg);
+    assert.deepEqual(conns.list(), []);
+    assert.equal(ctx.secretValues.size, 0);
+  } finally { await conns.dispose(); }
+});
+
+test('an in-flight generation waits for its owner after deletion and a retry checks the exact retirement marker', async () => {
+  const { Connections } = await imported;
+  const { SecretCleanupStore } = await import('../src/secret-cleanup-store.ts');
+  const cfg = config({ id: 'retirement-inflight' });
+  const ctx = context(cfg);
+  ctx.globalStorageUri.scheme = 'remote-test';
+  const storage = ctx.globalStorageUri.fsPath;
+  const conns = new Connections(ctx);
+  const cleanup = new SecretCleanupStore(storage, true);
+  const key = credentialKey({ ...cfg, passwordKey: 'staged' });
+  const token = cleanup.begin(cfg.id, key, 'staged');
+  ctx.secretValues.set(key, 'in-flight');
+  const state = globalThis.__dbClientConnectionsTest;
+  const warnings = state.warnings = [];
+  try {
+    await conns.remove(conns.list()[0]);
+    assert.deepEqual([...ctx.secretValues.keys()], [key]);
+    assert.match(warnings.at(-1), /could not verify removal/i);
+    cleanup.markPending(token);
+    const file = join(storage, 'connection-profiles', createHash('sha256').update(cfg.id).digest('hex'), '1.json');
+    const tombstone = readFileSync(file, 'utf8');
+    rmSync(file);
+    await conns.retrySecretCleanup();
+    assert.equal(ctx.secretValues.get(key), 'in-flight', 'a lost visible-only tombstone cannot authorize removal');
+    writeFileSync(file, JSON.stringify({ id: cfg.id }));
+    await conns.retrySecretCleanup();
+    assert.equal(ctx.secretValues.get(key), 'in-flight', 'a compacted revision or historical tombstone is not consent');
+    writeFileSync(file, tombstone);
+    assert.equal(await conns.retrySecretCleanup(), 0);
+    assert.equal(ctx.secretValues.size, 0);
+  } finally {
+    state.warnings = undefined;
+    cleanup.release(token);
+    await conns.dispose();
   }
 });
 
@@ -1436,6 +1803,24 @@ test('target replacement retires sessions and refuses the old driver before a re
   const fresh = await conns.driver(conns.list()[0]);
   assert.notEqual(fresh, retained);
   assert.equal(opens.at(-1).closed, false);
+});
+
+test('the profile poll detects credential replacement for production results after the session is gone', async () => {
+  const { Connections } = await imported;
+  const cfg = config({ id: 'retained-production-grid', production: true });
+  const ctx = context(cfg);
+  const resultsWindow = new Connections(ctx), editor = new Connections(ctx);
+  try {
+    resultsWindow.retainedResultProfiles = () => [cfg];
+    let changes = 0;
+    resultsWindow.onChange(() => { changes++; });
+    assert.equal(resultsWindow.hasSqlSessions(cfg.id), false);
+    resultsWindow.reconcileProfiles();
+    assert.equal(changes, 0);
+    await editor.save(cfg, 'rotated', cfg, 'secret');
+    resultsWindow.reconcileProfiles();
+    assert.ok(changes > 0);
+  } finally { await Promise.all([resultsWindow.dispose(), editor.dispose()]); }
 });
 
 test('an editing window confirms a replacement even when only another window has sessions', async () => {
@@ -1708,3 +2093,23 @@ test('only SQL sessions cap their metadata-lock wait, and an invalid setting kee
   }
 });
 
+
+test('a production connection test rejects conflicting MySQL identity instead of offering a degraded save', async () => {
+  const { Connections } = await imported;
+  const { MySqlSessionMismatchError } = await import('../src/connection-error.ts');
+  const state = globalThis.__dbClientConnectionsTest;
+  const cfg = config({ id: 'mysql-identity-mismatch', engine: 'mysql', port: 3306, production: true });
+  const conns = new Connections(context(cfg));
+  const warnings = [];
+  const before = opens.length;
+  state.schemaForConfirmation = async () => { throw new MySqlSessionMismatchError('The metadata connection reached another backend.'); };
+  try {
+    await assert.rejects(conns.test(cfg, undefined, cfg, warning => warnings.push(warning)), MySqlSessionMismatchError);
+    assert.deepEqual(warnings, []);
+    assert.equal(opens.length - before, 2);
+    assert.ok(opens.slice(before).every(d => d.closed));
+  } finally {
+    state.schemaForConfirmation = undefined;
+    await conns.dispose();
+  }
+});
