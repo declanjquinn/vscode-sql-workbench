@@ -16,7 +16,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { connect as tcpConnect, createServer } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
 import { DatabaseSync } from 'node:sqlite';
-import { mysqlWriteApproval, postgresIsolationApproval } from '../../src/operation-target.ts';
+import { mysqlCancellationApproval, mysqlWriteApproval, postgresIsolationApproval } from '../../src/operation-target.ts';
 import { hasLocalStorage } from '../../src/private-file.ts';
 import { QueryBindingStore } from '../../src/query-binding-store.ts';
 import { ProfileStore } from '../../src/profile-store.ts';
@@ -78,6 +78,8 @@ async function runUiRegression() {
   prod.user = stage.user = uiUser;
   prod.password = stage.password = '';
   prod.mysqlWriteApproval = mysqlWriteApproval(prod);
+  // The fixture is reached directly. Without a verified route, production writes outside a transaction are refused.
+  prod.mysqlCancellationRoute = mysqlCancellationApproval(prod);
   const sqlBatch = join(runDir, 'batch.sql');
   const quotedTable = quoteIdent(table);
   const quotedSwitchSchema = quoteIdent(switchSchema);
