@@ -621,7 +621,7 @@ export class Connections {
           signal.throwIfAborted();
           if (e instanceof MySqlSessionMismatchError) throw e;
           if (mysqlProductionAccess(cfg) === 'write') {
-            throw new ConnectionActionError('Confirmed writes require a verified MySQL session. Check the database account, Performance Schema access and proxy routing.', { cause: e });
+            throw new ConnectionActionError('Confirmed writes require a verified MySQL or MariaDB session. Check the database account, Performance Schema access and proxy routing.', { cause: e });
           }
           warn?.(connectionErrorText(e, 'The connection test could not verify the SQL session.'));
         }
@@ -1059,11 +1059,11 @@ function connectionFields(draft: ConnectionDraft, old?: ConnConfig) {
       async edit() {
         const items: { label: string; description?: string; detail?: string; production: boolean; write?: boolean }[] = [
           { label: 'No', production: false },
-          { label: 'Yes', description: cfg.engine === 'mysql' ? 'Read-only · use a dedicated reporting login' : 'Ask before running statements that can change data', production: true },
+          { label: 'Yes', description: cfg.engine !== 'postgres' ? 'Read-only · use a dedicated reporting login' : 'Ask before running statements that can change data', production: true },
         ];
         // A localhost endpoint can be an SSH tunnel or proxy to a remote server, so protection is opt-out for every host.
         if (cfg.production !== false) items.reverse();
-        if (cfg.engine === 'mysql') items.push({ label: 'Yes, allow confirmed writes', production: true, write: true,
+        if (cfg.engine !== 'postgres') items.push({ label: 'Yes, allow confirmed writes', production: true, write: true,
           detail: 'Only for a verified direct or session-pinned route. Statements can use all privileges of the login. Stop cannot guarantee rollback.' });
         const pick = await vscode.window.showQuickPick(items,
           { placeHolder: 'Is this a production database? Choose Yes for databases reached through an SSH tunnel or local proxy.', ignoreFocusOut: true });

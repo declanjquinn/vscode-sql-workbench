@@ -15,9 +15,9 @@ import { schemas, tables, columns, columnNames, tableNames, editTarget, applyEdi
   recordRoutineRollback, statementCompletionUnknown, currentCatalogSnapshot, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from './drivers.ts';
 import type { Column, ConnConfig, Driver, ObjectDetail, Result } from './drivers.ts';
 import { splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, endsPostgresTransaction, postgresEncodingCommand, readsOnly, setsSession, requiresPostgresSessionAffinity,
-  requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
+  requiresProductionConfirmation, mayWriteNontransactionally, mysqlAutocommitWrite, mysqlRecoveryStatement, partialEffectsStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
 import type { EditTarget, QueryMarker } from './sql.ts';
-import { connectionTarget, endpointTarget, hasPostgresSessionAffinity, matchesQueryBinding, mysqlProductionAccess, mysqlReadOnlyMessage, requireMySqlUserStatement, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
+import { connectionTarget, endpointTarget, hasMySqlCancellationRoute, hasPostgresSessionAffinity, matchesQueryBinding, mysqlProductionAccess, mysqlReadOnlyMessage, requireMySqlUserStatement, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
   canRollbackPostgresSession, postgresIsolationRequired, requirePostgresUserStatement, commandMessage, displayLabel, displayName, displaySql, hasHiddenNameChars, mysqlGridProofRequired, hasMySqlCancellationChoice } from './operation-target.ts';
 import { resultBudgetBytes, resultBudgetLabel } from './result-budget.ts';
 import { containsCredentialSql } from './query-history.ts';
@@ -78,12 +78,13 @@ const catalogFailure = 'Could not read the database catalog. Check the connectio
 const targetCheckFailure = 'Could not verify the current PostgreSQL database or role. Check the connection before trying again.';
 const resultSessionEnded = 'The SQL session ended. Run the query again before editing.';
 const implicitCommitWarning = 'This statement may implicitly commit earlier uncommitted work, even if the statement fails.';
+const closeOnStopWarning = 'Stop and the time limit can only close this SQL session. The server may still finish and commit this statement.';
+const transactionRequired = 'This write would commit even if you stop it or it times out, because Stop can only close this SQL session. ' +
+  'Run START TRANSACTION first, then this statement, then COMMIT or ROLLBACK. On a direct or verified route you can instead choose Verified cancellation routing in Edit Connection.';
 const mysqlSchemaOnSessionNotice = 'Performance Schema cannot show this SQL session to another connection, so its database was read on the session itself. ' +
   'The previous statement\'s ROW_COUNT() and FOUND_ROWS(), and on MySQL its warnings, are no longer available.';
 const productionGridLimit = 12;
 const postgresProbeMaxBytes = 64 * 1024;
-const partialEffectsStatement = (sql: string) => /^\s*(call|do|begin|if|case|loop|while|repeat|for|declare|execute|exec)\b/i.test(
-  sql.replace(/^(\s|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)*/, ''));
 const previewSql = (preview: TablePreview, rowLimit: number) => rowLimit > 0 ? `${preview.statement}\nLIMIT ${rowLimit}` : preview.statement;
 async function observePostgresTarget(d: Driver) {
   const failure = () => new ConnectionActionError(targetCheckFailure);
@@ -206,6 +207,17 @@ export function activate(ctx: vscode.ExtensionContext) {
     const before = searchPaths.get(d);
     searchPaths.set(d, path);
     return before !== undefined && before !== path;
+  };
+  // SQL sessions that ran statements, so an open transaction stays visible after its script ends or another editor is active.
+  const transactionSessions = new Map<EditorQueryScope | string, { cfg: ConnConfig; driver: Driver; uri: string }>();
+  const pendingTransactions = () => {
+    const pending = new Map<EditorQueryScope | string, { state: 'open' | 'unknown'; uri: string }>();
+    for (const [key, { cfg, driver, uri }] of transactionSessions) {
+      if (!conns.isCurrentSession(cfg, driver, typeof key === 'string' ? undefined : key)) { transactionSessions.delete(key); continue; }
+      const state = driver.transactionState;
+      if (state === 'open' || state === 'unknown') pending.set(key, { state, uri });
+    }
+    return pending;
   };
   let columnCache = new Map<string, { until: number; names: string[] }>();
   let completionLookups = 0;
@@ -453,18 +465,27 @@ export function activate(ctx: vscode.ExtensionContext) {
     const { bound, cfg, schema, scope } = doc && (doc.languageId === 'sql' || doc === queryEditor.activeDocument) ? queryTarget(doc) : {
       cfg: active, schema: active && conns.defaults.get(active.id), bound: false, scope: undefined,
     };
-    status.backgroundColor = cfg?.production ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    const pending = pendingTransactions();
+    const own = cfg && pending.get(scope ?? cfg.id);
+    const [other] = own ? [] : pending.values();
+    const transaction = own ? own.state === 'open' ? 'Open transaction' : 'Transaction may be open' : other && 'Open transaction in another SQL session';
+    const transactionText = transaction ? ` · $(warning) ${transaction}` : '';
+    const transactionTip = own ? `\n${transaction}. Its changes are not committed and it can hold locks. Run COMMIT or ROLLBACK.`
+      : other ? `\n${transaction}. Return to ${displayName(other.uri)} and run COMMIT or ROLLBACK.` : '';
+    // Production already uses the warning colour, so an open transaction there needs a different one.
+    const background = cfg?.production ? own ? 'error' : 'warning' : transaction && 'warning';
+    status.backgroundColor = background ? new vscode.ThemeColor(`statusBarItem.${background}Background`) : undefined;
     const prod = cfg?.production ? mysqlProductionAccess(cfg) === 'read' ? 'Production · Read-only · ' : 'Production · ' : '';
     if (bound) {
       const ready = cfg && (scope || schema);
-      status.text = ready ? `$(database) ${prod}${displayLabel(cfg.name)} · ${schema === undefined ? '(no schema)' : displayLabel(schema)}` : '$(database) Choose Query Target';
+      status.text = ready ? `$(database) ${prod}${displayLabel(cfg.name)} · ${schema === undefined ? '(no schema)' : displayLabel(schema)}${transactionText}` : `$(database) Choose Query Target${transactionText}`;
       status.command = 'dbClient.chooseQueryTarget';
-      status.tooltip = ready ? targetLabel(cfg, schema) : 'Choose a saved connection and schema for this query.';
+      status.tooltip = (ready ? targetLabel(cfg, schema) : 'Choose a saved connection and schema for this query.') + transactionTip;
       return;
     }
-    status.text = `$(database) ${prod}${cfg ? displayLabel(cfg.name) + (schema ? ` · ${displayLabel(schema)}` : '') : 'No connection'}`;
+    status.text = `$(database) ${prod}${cfg ? displayLabel(cfg.name) + (schema ? ` · ${displayLabel(schema)}` : '') : 'No connection'}${transactionText}`;
     status.command = 'dbClient.switchConnection';
-    status.tooltip = cfg ? targetLabel(cfg, schema) + '. Click to switch.' : 'Choose a database connection.';
+    status.tooltip = (cfg ? targetLabel(cfg, schema) + '. Click to switch.' : 'Choose a database connection.') + transactionTip;
   };
   function canRetainResult(set: Live) {
     let saved: ConnConfig | undefined;
@@ -899,6 +920,14 @@ export function activate(ctx: vscode.ExtensionContext) {
     checkExecutionProfile(cfg);
     if (!recovery && !inspection && previous && !await reviewPartialWrite(profile, previous)) return;
     await checkBoundAffinity(job, profile, d, scope, sql);
+    const closesOnStop = !!profile.production && cfg.engine !== 'postgres' && !hasMySqlCancellationRoute(profile);
+    if (closesOnStop && mysqlAutocommitWrite(sql, cfg.engine)) {
+      // Only ask the server when an earlier error left the state unknown: the check replaces ROW_COUNT() and warnings.
+      const state = d.transactionState ?? 'unknown';
+      if (state === 'idle' || state === 'unknown' && await readTransactionStatus(job, cfg, d, sensitive) === 'idle') {
+        throw new ConnectionActionError(transactionRequired);
+      }
+    }
     if (!needsConfirmation) return { profile, productionAtStart };
     const sessionSetting = cfg.engine === 'postgres' && requiresPostgresSessionAffinity(sql);
     // A query before SET TRANSACTION can establish a snapshot. An aborted transaction only accepts recovery commands.
@@ -959,7 +988,8 @@ export function activate(ctx: vscode.ExtensionContext) {
     checkExecutionProfile(cfg);
     const question = approved.production ? 'Run this statement on production?' : rerun ? 'Rerun this statement? It can change data.' : 'Run this statement?';
     const implicitCommit = approved.production && mayImplicitlyCommit(sql, cfg.engine);
-    const detail = (risk ? risk + '\n\n' : '') + (implicitCommit ? implicitCommitWarning + '\n\n' : '') +
+    const unprotected = closesOnStop && !isTransactionControl(sql, cfg.engine) && (implicitCommit || partialEffectsStatement(sql));
+    const detail = (risk ? risk + '\n\n' : '') + (implicitCommit ? implicitCommitWarning + '\n\n' : '') + (unprotected ? closeOnStopWarning + '\n\n' : '') +
       (sessionSetting ? 'This changes backend session state and can affect subsequent transactions.\n\n' : '') +
       (onSession ? mysqlSchemaOnSessionNotice + '\n\n' : '') + displaySql(sql);
     if (!(await confirm(question + '\n' + label, rerun ? 'Rerun' : 'Run', detail))) return;
@@ -1039,7 +1069,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (driver.mysqlQueryTimeoutMs) operation.cancelDeadline = setTimeout(() => {
         if (job.operation !== operation || driver.busy === false) return;
         driver.abort();
-        void vscode.window.showWarningMessage('MySQL did not finish cancelling within 10 seconds. Closed this session. Verify the outcome before retrying.');
+        void vscode.window.showWarningMessage('The server did not finish cancelling within 10 seconds. Closed this session. Verify the outcome before retrying.');
       }, 10_000);
       operation.cancel = driver.cancel(() => conns.fresh(cfg)).then(outcome => {
         if (outcome === 'disconnected') void vscode.window.showWarningMessage(
@@ -1072,6 +1102,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       execution = undefined;
       queryEditor.setRunning(false);
       void vscode.commands.executeCommand('setContext', 'dbClient.executing', false);
+      paint();
     }
   }
 
@@ -1178,7 +1209,7 @@ export function activate(ctx: vscode.ExtensionContext) {
           // a late timer cancel the next statement on a shared connection.
           const deadline = d.mysqlQueryTimeoutMs && setTimeout(() => {
             if (execution !== job || job.stopped || job.operation?.driver !== d) return;
-            void vscode.window.showWarningMessage('Production MySQL statement timed out. Requesting Stop. Check the outcome before retrying.');
+            void vscode.window.showWarningMessage('The production statement timed out. Requesting Stop. Check the outcome before retrying.');
             void stop()?.catch(() => {});
           }, d.mysqlQueryTimeoutMs);
           try {
@@ -1506,7 +1537,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (doc.isClosed) return;
       const sets: Live[] = [];
       let remaining = resultBudgetBytes;
-      let ran = false;
+      let ran = false, finished = 0;
       for (const s of stmts) {
         const preview = scope?.tablePreview?.statement === s.text.replace(/\r\n/g, '\n') ? scope.tablePreview : undefined;
         const rowLimit = limit(doc);
@@ -1527,6 +1558,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         if (!approved || job.stopped || doc.isClosed) break;
         const { ok, set, completed } = await runStatement(job, approved, d, sql, `Result ${sets.length + 1}`, scope, rowLimit, remaining, preview, verifyDocument, historySensitive);
         recordSharedTransaction(d, cfg.engine, sql, doc, scope, ok, completed);
+        transactionSessions.set(scope ?? cfg.id, { cfg, driver: d, uri: doc.uri.toString() });
         ran = true;
         if (sets.length && (setsSession(sql, cfg.engine) || !readsOnly(sql, cfg.engine))) {
           for (const previous of sets) {
@@ -1540,8 +1572,16 @@ export function activate(ctx: vscode.ExtensionContext) {
           remaining -= set.retainedBytes;
         }
         if (!ok) break;
+        finished++;
       }
       if (!ran) return;
+      if (finished < stmts.length) {
+        // PostgreSQL reports its status only after the error. Wait for it, unless Stop ended the run.
+        if (cfg.engine === 'postgres' && d.transactionState === 'unknown' && !job.stopped) await readTransactionStatus(job, cfg, d).catch(() => {});
+        const left = pendingTransactions().get(scope ?? cfg.id);
+        if (left) void vscode.window.showWarningMessage(`${displayName(cfg.name)}: the run ended early and its transaction ${left.state === 'open' ? 'is' : 'may be'} still open. ` +
+          'Its changes are not committed and it can hold locks that block other sessions. Run COMMIT or ROLLBACK.');
+      }
       for (const set of sets) ensureOwnedResult(set);
       live = sets.filter(canRetainResult);
       dirty = false;

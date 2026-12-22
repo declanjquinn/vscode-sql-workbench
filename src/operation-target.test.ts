@@ -39,8 +39,8 @@ test('target labels use the confirmed database and visibly distinguish productio
     /Configured login reader · Effective account owner@localhost/);
 });
 
-test('production MySQL defaults to reporting and binds write approval to one endpoint', () => {
-  const read = { ...profile, ssl: true };
+for (const engine of ['mysql', 'mariadb'] as const) test(`production ${engine} defaults to reporting and binds write approval to one endpoint`, () => {
+  const read = { ...profile, engine, ssl: true };
   const write = { ...read, mysqlWriteApproval: mysqlWriteApproval(read) };
   assert.equal(mysqlProductionAccess(read), 'read');
   assert.equal(mysqlProductionAccess(write), 'write');
@@ -56,7 +56,8 @@ test('production MySQL defaults to reporting and binds write approval to one end
   }
   for (const sql of ['UPDATE t SET a=1', 'START TRANSACTION READ WRITE', 'CALL report()', 'SET ROLE ALL', 'COMMIT',
     'DELETE FROM t', 'CREATE TABLE a (id INT)', 'SELECT * FROM t FOR UPDATE', 'SELECT 1 INTO @a',
-    'SELECT 1; SELECT 2', 'SELECT /*+ MAX_EXECUTION_TIME(600000) */ 1', 'WITH q AS (SELECT 1) DELETE FROM t']) {
+    'SELECT 1; SELECT 2', 'SELECT /*+ MAX_EXECUTION_TIME(600000) */ 1', 'WITH q AS (SELECT 1) DELETE FROM t',
+    'SET STATEMENT tx_read_only=0 FOR DELETE FROM t', 'ANALYZE DELETE FROM t']) {
     assert.throws(() => requireMySqlUserStatement(read, sql), /read-only/);
     requireMySqlUserStatement(write, sql);
   }

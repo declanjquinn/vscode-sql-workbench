@@ -81,11 +81,11 @@ export const credentialTarget = (cfg: ConnConfig) =>
 export const endpointTarget = (cfg: ConnConfig) => JSON.stringify([credentialTarget(cfg), cfg.database]);
 // Legacy profiles have no approval. A changed login, TLS identity or database must never inherit it.
 export const mysqlWriteApproval = (cfg: ConnConfig) => JSON.stringify(['confirmed-mysql-writes', endpointTarget(cfg)]);
-export const mysqlProductionAccess = (cfg: ConnConfig) => cfg.engine === 'mysql' && cfg.production
+export const mysqlProductionAccess = (cfg: ConnConfig) => cfg.engine !== 'postgres' && cfg.production
   ? cfg.mysqlWriteApproval === mysqlWriteApproval(cfg) ? 'write' : 'read' : undefined;
-export const mysqlReadOnlyMessage = 'This production MySQL profile is read-only. Use a reporting query, or explicitly allow confirmed writes in Edit Connection on a verified direct or session-pinned route.';
+export const mysqlReadOnlyMessage = 'This production MySQL or MariaDB profile is read-only. Use a reporting query, or explicitly allow confirmed writes in Edit Connection on a verified direct or session-pinned route.';
 export function requireMySqlUserStatement(cfg: ConnConfig, sql: string) {
-  if (mysqlProductionAccess(cfg) === 'read' && !mysqlReportingStatement(sql)) {
+  if (mysqlProductionAccess(cfg) === 'read' && !mysqlReportingStatement(sql, cfg.engine)) {
     throw new ConnectionActionError(mysqlReadOnlyMessage);
   }
 }

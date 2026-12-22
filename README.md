@@ -73,9 +73,12 @@ extension. Old builds may have kept credentials after deletion. Rotate or revoke
 
 ## Production profiles
 
-**MySQL access in 0.0.3.** Existing production profiles and new profiles marked **Yes** default to read-only.
+**MySQL and MariaDB access.** Existing production profiles and new profiles marked **Yes** default to read-only. MariaDB
+profiles gained this mode later than MySQL ones: one saved as **Yes** becomes read-only until you allow confirmed writes.
 The status bar shows **Production · Read-only**. The driver sets and checks
-[READ ONLY on the MySQL session](https://dev.mysql.com/doc/refman/8.4/en/set-transaction.html) before use.
+[READ ONLY on the session](https://dev.mysql.com/doc/refman/8.4/en/set-transaction.html) before use, and sets it again before
+each statement that can run server code, because a function can clear it for later statements. On MySQL that also
+clears the previous statement's warnings, so read them with `SHOW WARNINGS` first.
 The editor permits reporting SELECTs, including aggregates and read-only CTEs, simple SHOW and USE, and ROLLBACK.
 It refuses writes, locking reads, SELECT INTO, session changes such as SET, optimizer hints and ambiguous SQL.
 Results stay read-only and skip grid-edit metadata checks. Keep the server login restricted even in this mode.
@@ -86,8 +89,9 @@ The choice applies to one login, endpoint, TLS identity and database. Switching 
 Finish any pending work first. The ordinary **Yes** choice returns to reporting mode. If the extension cannot
 verify profile storage, write approval expires when the reviewing host closes. The next host defaults to read-only.
 
-MySQL verifies `CURRENT_USER()` on the original connection, refuses a username that differs from the configured login,
-and reads `CURRENT_ROLE()` on MySQL 8 and later. Statement and grid approvals show the authenticated account and
+Production refuses a MariaDB server saved as MySQL, or the reverse, because their limits and identity checks differ.
+The driver verifies `CURRENT_USER()` on the original connection, refuses a username that differs from the configured login,
+and reads `CURRENT_ROLE()` on MariaDB and on MySQL 8 and later. Statement and grid approvals show the authenticated account and
 the [roles active at login](https://dev.mysql.com/doc/refman/8.4/en/roles.html). Later role changes in write mode
 can change effective privileges. The extension avoids running identity probes between user statements because
 they would replace diagnostics. Each helper must agree on server identity, account and login roles.
@@ -103,6 +107,11 @@ Marking a profile **Production** does the following:
   back on. If a profile was edited, run the query from the editor again before refreshing or applying an old result.
 - MySQL/MariaDB statements that may implicitly commit earlier work (DDL, `LOCK TABLES`, `SET autocommit = 1`, `CALL`
   and others, per `mayImplicitlyCommit` in `src/sql.ts`) carry a warning in the confirmation.
+- With *Close this session only* as the Stop choice, a MySQL/MariaDB `INSERT`, `UPDATE`, `DELETE`, `REPLACE` or `LOAD DATA` is refused
+  unless a transaction is open or autocommit is off (`mysqlAutocommitWrite` in `src/sql.ts`). Outside a transaction the server
+  would finish and commit the write after Stop or a timeout. Inside one, closing the session rolls it back. No
+  transaction can hold DDL or a routine that commits, so those confirmations carry a warning instead. A `SELECT`
+  that calls a writing function is not recognised.
 - Query History hides production SQL text and server messages unless `dbClient.recordProductionSql` is on.
   Recognised credential statements stay hidden. Numeric write counts, including zero, remain visible when available.
 - Disconnect clears that connection's production result tabs and drafts in this window. Deleting the profile
@@ -121,7 +130,7 @@ Marking a profile **Production** does the following:
 - The status bar turns to the warning colour and shows `Production`.
 
 Production confirmations do not audit grants, estimate affected rows, check plans or wrap statements in a transaction.
-MySQL profiles with confirmed writes, MariaDB profiles and PostgreSQL profiles retain the login's normal access.
+MySQL and MariaDB profiles with confirmed writes and PostgreSQL profiles retain the login's normal access.
 Other clients and profiles have their own settings. A profile marked **No** asks only before high-risk SQL.
 
 ### Statement guards
@@ -140,18 +149,24 @@ certainty, such as a MariaDB MSSQL-mode `[bracket]` name. Select Rows on a produ
 On any profile, refreshing a result whose statement is not read-only asks before re-running it. Run All refuses a
 script whose statement boundaries are uncertain, for example after a stored program without `DELIMITER`.
 
-**High-risk SQL** (`highRiskReason` in `src/sql.ts`) is an `UPDATE` or `DELETE` with no top-level `WHERE`, any
-`TRUNCATE`, or any `DROP`. A `LIMIT`, a join condition, or a `WHERE` inside a subquery does not count as a `WHERE`.
-MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
+**High-risk SQL** (`highRiskReason` in `src/sql.ts`) is:
+
+- an `UPDATE` or `DELETE` with no top-level `WHERE`. A `LIMIT`, a join condition, or a `WHERE` inside a subquery does not count;
+- an `UPDATE` or `DELETE` whose `WHERE`, or one side of an `OR` in it, names no column (`1 = 1`, `TRUE`) or compares a column to
+  itself;
+- any `TRUNCATE` or `DROP`, except MySQL/MariaDB `DROP TEMPORARY ...`;
+- an `ALTER TABLE` that drops a column or partition, truncates a partition or discards a tablespace. Dropping an index, key,
+  constraint or default is not;
+- `CALL`, `EXECUTE` and a PostgreSQL `DO` block, because the SQL they run is not inspected.
 
 - On a Production profile, the usual confirmation opens with the reason.
 - On any other profile, Run Statement, Run Selection or All (once for each such statement in a batch) and Refresh show
   a confirmation with the connection, host, login, database and the exact SQL before anything is sent. Other
   statements on those profiles still run without a prompt.
 - SQL the lexer cannot fully read (backslash escapes in strings, MySQL `/*! */` comments, MariaDB `[bracket]` names,
-  several statements in one run) is treated as high-risk if it contains any of those four keywords.
-- Not inspected: SQL run indirectly through `CALL`, `DO`, `EXECUTE`, functions or triggers; `MERGE`;
-  `ALTER TABLE ... DROP COLUMN`; and a `WHERE` that matches every row, such as `WHERE 1 = 1`.
+  several statements in one run) is treated as high-risk if it contains `UPDATE`, `DELETE`, `TRUNCATE` or `DROP`.
+- Not recognised: SQL run through functions, triggers or a MySQL/MariaDB `DO`; `MERGE`; `ALTER TABLE` type changes that
+  truncate values; and a `WHERE` that names a column and still matches every row, such as `WHERE id > 0`.
 
 ## How statements run
 
@@ -162,6 +177,11 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
   result or other error closes the connection. PostgreSQL uses the extended protocol, which accepts one statement.
 - **Autocommit is left at the server default.** Where the profile allows transaction management, you control
   `BEGIN`, `COMMIT` and `ROLLBACK`. Grid Apply is the exception (see below).
+- **Open transactions.** The status bar shows *Open transaction* while the current SQL session has one, and names the
+  editor to return to when it belongs to another session. A script that ends early, because a statement failed, you
+  cancelled a confirmation or you pressed Stop, leaves its transaction open and says so. The extension never commits
+  or rolls it back for you. MySQL and MariaDB errors carry no transaction status, so after an error that may have
+  ended the transaction the status bar says *Transaction may be open* until the next successful statement.
 - **Sessions.** SQL files without a bound target share one session per connection. A *Shared SQL session* note in
   confirmations shows that other editors share its transaction. A query tab opened from the Schemas view (New Query,
   Select Rows) is bound to a connection and schema by a `-- SQL Workbench bound query <token>` line and gets its own
@@ -182,14 +202,17 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
 
 ### Session limits and cancellation
 
-- **Production MySQL timeout** (`dbClient.mysqlProductionTimeoutSeconds`, default 30) sets the ceiling for the
+- **Production timeout, MySQL and MariaDB** (`dbClient.mysqlProductionTimeoutSeconds`, default 30) sets the ceiling for the
   session's [max_execution_time](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_max_execution_time),
-  preserving a shorter server value. MySQL applies it to eligible read-only SELECTs. The editor also requests Stop
-  after this duration for each dispatched statement, including writes. If cancellation has not finished after
+  preserving a shorter server value. MySQL applies it to eligible read-only SELECTs. On MariaDB it sets
+  `max_statement_time`, which also undoes a long InnoDB write and keeps its transaction. A stored procedure can
+  continue after one of its statements is interrupted. The editor also requests Stop
+  after this duration (2 seconds later on MariaDB, so that the server's own limit acts first) for each
+  dispatched statement, including writes. If cancellation has not finished after
   another 10 seconds, the extension closes the connection. Cancellation cannot guarantee rollback. Verify the
   outcome independently before retrying interrupted work.
 - **Row limit** (`dbClient.rowLimit`, default 1000, 0 for none) caps displayed rows. With verified cancellation routing,
-  production MySQL reporting sessions also request `KILL QUERY` when simple table reads exceed the limit.
+  production MySQL and MariaDB reporting sessions also request `KILL QUERY` when simple table reads exceed the limit.
   Other MySQL/MariaDB sessions only request automatic cancellation for statements exempt from production
   confirmation, such as simple `SHOW` queries. Views may have side effects. Without a successful stop, extra
   rows are discarded while the query runs. Select Rows adds `LIMIT 1000` and has its own per-tab
@@ -211,7 +234,9 @@ MySQL/MariaDB `DROP TEMPORARY ...` is exempt.
   this session's connection attribute, and runs `KILL QUERY`. Nontransactional changes can survive cancellation.
   If verification fails or the request takes more than 10 seconds, the connection is closed. *Close this session only* closes the
   connection. **The server may still finish and commit a statement whose connection was closed**, and any open
-  transaction is rolled back. A second Stop always closes the connection. Profiles saved before this choice existed
+  transaction is rolled back. Production writes therefore need an open transaction with this choice. *Verified cancellation
+  routing* does not require one, but falls back to closing the connection if the helper session cannot verify or reach the
+  server, so an open transaction is still the safer way to write. A second Stop always closes the connection. Profiles saved before this choice existed
   keep closing the session, and say so once per window the first time you run SQL on one.
 - **Lock waits (MySQL/MariaDB)**: a statement waiting for a metadata lock, such as `ALTER TABLE` on a busy table,
   blocks every later query on that table, and the server default wait is a year on MySQL and a day on MariaDB. When a
@@ -241,8 +266,9 @@ columns, and nothing broader, to a restricted fixture user. MySQL and MariaDB sh
 tables only to logins with the global `PROCESS` privilege, so without it results are not proven and grids on
 production or remote profiles stay read-only. When a profile is saved as
 Production, the connection test runs `schemaForConfirmation`. A missing independent check blocks confirmed
-MySQL writes and prompts before saving a restricted profile. Production MySQL also checks that the server's
-`CONNECTION_ID()` matches the connection handshake, and compares `@@server_uuid` between sessions.
+MySQL writes and prompts before saving a restricted profile. Production also checks that the server's
+`CONNECTION_ID()` matches the connection handshake, and compares `@@server_uuid` (MySQL) or `server_uid` (MariaDB versions that
+have it) between sessions.
 
 Keep `PROCESS` and `TRIGGER` off reporting accounts. The [MySQL privilege reference](https://dev.mysql.com/doc/refman/8.4/en/privileges-provided.html)
 explains the additional visibility and trigger-management rights they grant. Restrict Performance Schema grants
@@ -273,7 +299,7 @@ direct server or a pool that gives each client its own backend and resets it bef
 
 ## Editing results in the grid
 
-A production MySQL reporting profile never offers grid edits. On other profiles a result is editable
+A production MySQL or MariaDB reporting profile never offers grid edits. On other profiles a result is editable
 only when all of the following hold (`editTarget`, `ensureMySqlTable` and `applyEdits` in
 `src/drivers.ts`):
 
@@ -314,7 +340,7 @@ afterwards. If the outcome cannot be confirmed, the grid is frozen and the next 
 | --- | --- | --- |
 | `dbClient.rowLimit` | `1000` | Maximum rows kept per result. `0` disables the row cap. Use SQL `LIMIT` to bound MySQL/MariaDB table reads. |
 | `dbClient.lockWaitTimeout` | `10` | Seconds a MySQL/MariaDB SQL session may wait for a metadata lock. `0` keeps the server's value. Applies to sessions opened afterwards. Machine-scoped. |
-| `dbClient.mysqlProductionTimeoutSeconds` | `30` | Seconds per production MySQL editor statement, from 1 to 3600. Applies to newly opened sessions. Machine-scoped. |
+| `dbClient.mysqlProductionTimeoutSeconds` | `30` | Seconds per production MySQL or MariaDB editor statement, from 1 to 3600. Applies to newly opened sessions. Machine-scoped. |
 | `dbClient.recordProductionSql` | `false` | Keep SQL text and server messages in Query History for Production profiles. Machine-scoped. |
 
 Per-profile settings: Use SSL (with optional CA file and TLS certificate hostname), Production, *Query cancellation*

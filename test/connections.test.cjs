@@ -207,7 +207,7 @@ test('MySQL writes require a separate explicit production choice and a functioni
   const conns = new Connections(context(cfg));
   state.schemaForConfirmation = () => { throw new Error('missing attributes'); };
   try {
-    await assert.rejects(conns.test(cfg, 'fixture', cfg), /require a verified MySQL session/);
+    await assert.rejects(conns.test(cfg, 'fixture', cfg), /require a verified MySQL or MariaDB session/);
   } finally {
     state.schemaForConfirmation = undefined;
     await conns.dispose();

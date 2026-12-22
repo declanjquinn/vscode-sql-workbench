@@ -5,7 +5,7 @@ import mysql from 'mysql2/promise';
 import { createConnection } from 'mysql2';
 import type { Connection as CoreConnection, FieldPacket } from 'mysql2';
 import pg from 'pg';
-import { incompleteDeleteProjection, isTransactionControl, postgresEncodingCommand, readsOnly, requiresProductionConfirmation } from './sql.ts';
+import { incompleteDeleteProjection, isTransactionControl, mayImplicitlyCommit, partialEffectsStatement, postgresEncodingCommand, readsOnly, requiresProductionConfirmation } from './sql.ts';
 import type { Dialect, Edit, EditTarget } from './sql.ts';
 import { limitMySqlPackets, wireLimitedResults } from './mysql-packet-limit.ts';
 import { cancelPostgres, limitPostgresMessages, postgresOptions, postgresWireConnection, resolvedPostgresTransport } from './postgres-connection.ts';
@@ -105,6 +105,9 @@ export interface Driver {
   readonly rollbackOnLockTimeout?: boolean;
   /** MySQL/MariaDB: whether the session reported an open transaction after its last successful command. */
   readonly inTransaction?: boolean;
+  /** What the session last reported, without sending anything. `manual` is autocommit off with nothing open yet. `unknown`
+   * follows an error that may have ended or started a transaction, since an error carries no status. */
+  readonly transactionState?: 'open' | 'idle' | 'manual' | 'unknown';
   tableObjects(schema: string, table: string, kind: TableObjectKind): Promise<string[]>;
   tableObjectDetails(schema: string, table: string, kind: TableObjectKind, name: string): Promise<ObjectDetail[]>;
   setSchema(name: string): Promise<void>;
@@ -284,15 +287,22 @@ class MySql implements Driver {
   // The mysql2 promise wrapper exposes the underlying connection at runtime.
   private get core() { return (this.c as unknown as { connection: CoreConnection }).connection; }
   // mysql2 keeps the status flags of the session's last OK or EOF packet; an ERR packet leaves them unchanged.
-  get inTransaction() { return !!((this.core as unknown as { serverStatus: number }).serverStatus & 1); } // SERVER_STATUS_IN_TRANS
+  private get serverStatus() { return (this.core as unknown as { serverStatus: number }).serverStatus; }
+  get inTransaction() { return !!(this.serverStatus & 1); } // SERVER_STATUS_IN_TRANS
+  private transactionUnknown = false;
+  get transactionState() {
+    if (this.closed) return 'idle'; // The server rolls back when the session ends.
+    if (this.transactionUnknown) return 'unknown';
+    return this.serverStatus & 1 ? 'open' : this.serverStatus & 2 ? 'idle' : 'manual'; // SERVER_STATUS_AUTOCOMMIT
+  }
 
-  private operations = new Set<object>();
-  private track<T>(start: () => Promise<T>): Promise<T> {
+  private operations = new Set<{ stopped?: boolean }>();
+  private track<T>(start: (operation: { stopped?: boolean }) => Promise<T>): Promise<T> {
     const operation = {};
     this.operations.add(operation);
     const done = () => { this.operations.delete(operation); };
     let result: Promise<T>;
-    try { result = start(); }
+    try { result = start(operation); }
     catch (error) { done(); throw error; }
     void result.then(done, done);
     return result;
@@ -321,7 +331,15 @@ class MySql implements Driver {
     stopHelper?: () => Promise<Driver>): Promise<Result> {
     const stop = this.cancellationRoute && singleStatement && maxRows < Infinity &&
       (this.reporting ? readsOnly(sql, this.engine) : !requiresProductionConfirmation(sql, this.engine)) ? stopHelper : undefined;
-    return this.track(() => this.runQuery(sql, params, onFetch, maxRows, false, maxBytes, onFields, stop));
+    const run = () => this.runQuery(sql, params, onFetch, maxRows, false, maxBytes, onFields, stop);
+    // A function can run SET SESSION transaction_read_only = 0, which unlocks the statements after it. Set the mode again
+    // before anything that can run server code. SHOW WARNINGS cannot, and still reads the previous statement's warnings.
+    if (!this.reporting || !singleStatement || !requiresProductionConfirmation(sql, this.engine)) return this.track(run);
+    return this.track(async operation => {
+      await this.runQuery('SET SESSION TRANSACTION READ ONLY', [], undefined, 0, false, 0, undefined, undefined, true);
+      if (operation.stopped) throw new Error('Stopped before running the statement.');
+      return run();
+    });
   }
   queryBound(sql: string, params: unknown[], maxRows = Infinity, maxBytes = Infinity): Promise<Result> {
     return this.track(() => this.runQuery(sql, params, undefined, maxRows, true, maxBytes));
@@ -357,6 +375,7 @@ class MySql implements Driver {
         if (bound && !this.closed) this.core.unprepare(sql);
       };
       const fail = (e: unknown) => {
+        if (mysqlRollbackNotice(this, e) || mayImplicitlyCommit(sql, this.engine) || partialEffectsStatement(sql)) this.transactionUnknown = true;
         cleanup();
         reject(e);
       };
@@ -438,6 +457,7 @@ class MySql implements Driver {
       const finish = () => {
         if (expectAcknowledgement && (sets !== 1 || !header)) return unexpected();
         cleanup();
+        if (!failure) this.transactionUnknown = false;
         const result: Result = { fields: [], raw: [], rows: [] };
         if (sets > 1) result.multipleResults = true;
         // CALL shows only its first result set. Later sets are drained for protocol state and warnings.
@@ -687,6 +707,7 @@ class MySql implements Driver {
   async cancel(helper?: () => Promise<Driver>): Promise<'disconnected' | undefined> {
     // A closed socket lets the server finish and commit. Even KILL QUERY can leave nontransactional changes.
     const operation = this.operations.size === 1 ? [...this.operations][0] : undefined;
+    if (operation) operation.stopped = true;
     if (!operation) {
       if (!this.operations.size) return;
       this.abort();
@@ -1005,6 +1026,10 @@ class Pg implements Driver {
     if (await this.currentSchema() !== name) throw new ConnectionActionError(`Could not select schema "${name}".`);
   }
   async currentSchema() { return ((await fixedQuery(this, 'SELECT pg_catalog.current_schema()', 1, 1)).rows[0]?.[0] ?? undefined) as string | undefined; }
+  get transactionState() {
+    if (!(this.c as unknown as { readyForQuery?: boolean }).readyForQuery) return 'unknown';
+    return this.c.getTransactionStatus() === 'I' ? 'idle' : 'open';
+  }
   async transactionStatus(): Promise<'idle' | 'active' | 'failed'> {
     // An error is delivered before ReadyForQuery. Synchronize only when the latest status is still outstanding.
     if (!(this.c as unknown as { readyForQuery?: boolean }).readyForQuery) await queryCommand(this, '');
@@ -1096,43 +1121,58 @@ export function mysqlRefusesBatches(core: CoreConnection): Promise<void> {
   });
 }
 
-type MySqlProductionSession = { account: { role: string; loginRoles?: string }; timeoutMs: number; uuid: string; reporting: boolean };
+type MySqlProductionSession = { account: { role: string; loginRoles?: string }; timeoutMs: number; uuid: unknown; reporting: boolean };
 
 // Capture authentication on this exact session before user SQL. Later probes on the user's connection
 // would replace ROW_COUNT(), FOUND_ROWS() and warnings. Never infer the user from the helper's login.
 async function prepareProductionMySql(core: CoreConnection, cfg: ConnConfig, seconds: number): Promise<MySqlProductionSession> {
-  const [row] = await mysqlBootstrapRows(core,
-    'SELECT CURRENT_USER(), VERSION(), CONNECTION_ID(), @@server_uuid, @@SESSION.max_execution_time', 5);
-  const [role, version, thread, uuid, prior] = row ?? [];
+  const maria = cfg.engine === 'mariadb';
+  const version = (await mysqlBootstrapRows(core, 'SELECT VERSION()', 1))[0]?.[0];
+  const release = typeof version === 'string' ? /^(\d+)\.(\d+)/.exec(version) : null;
+  if (!release) throw new ConnectionActionError('Could not verify the production server version.');
+  // The two servers limit query time and report their identity through different variables, so the saved type has to be right.
+  if (/mariadb/i.test(version as string) !== maria) {
+    throw new ConnectionActionError(`This production server is ${maria ? 'not MariaDB' : 'MariaDB, not MySQL'}. Choose the matching database type in Edit Connection.`);
+  }
+  const major = Number(release[1]);
+  // MariaDB's limit is in seconds and also stops writes; MySQL's is in milliseconds and applies to SELECT only.
+  const limit = maria ? { name: 'max_statement_time', unit: 1000 } : { name: 'max_execution_time', unit: 1 };
+  const readOnly = (maria ? major > 11 || major === 11 && Number(release[2]) >= 1 : major >= 8) ? 'transaction_read_only' : 'tx_read_only';
+  // MariaDB has no server_uuid, and versions without server_uid return NULL here and rely on host name, port and server id.
+  // Read it in the same statement as the connection ID, since a proxy can send two statements to different servers.
+  const serverIdentity = maria ? "(SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_VARIABLES WHERE VARIABLE_NAME = 'SERVER_UID')" : '@@server_uuid';
+  const [row] = await mysqlBootstrapRows(core, `SELECT CURRENT_USER(), CONNECTION_ID(), @@SESSION.${limit.name}, ${serverIdentity}`, 4);
+  const [role, thread, prior, uuid] = row ?? [];
   if (typeof role !== 'string' || !cfg.user || role.slice(0, role.lastIndexOf('@')) !== cfg.user ||
       role.lastIndexOf('@') < 1 || role.endsWith('@')) {
-    throw new MySqlSessionMismatchError('MySQL authenticated a different account from the configured login. Review the account mapping with the database owner.');
+    throw new MySqlSessionMismatchError(`${maria ? 'MariaDB' : 'MySQL'} authenticated a different account from the configured login. Review the account mapping with the database owner.`);
   }
-  if (typeof uuid !== 'string' || !uuid || !/^\d+$/.test(String(thread)) || Number(thread) !== core.threadId) {
-    throw new MySqlSessionMismatchError('The MySQL connection ID or server identity could not be verified. Use a direct or session-pinned route.');
+  if (!(typeof uuid === 'string' && uuid || maria && uuid === null) || !/^\d+$/.test(String(thread)) || Number(thread) !== core.threadId) {
+    throw new MySqlSessionMismatchError('The server\'s connection ID or identity could not be verified. Use a direct or session-pinned route.');
   }
-  if (typeof version !== 'string' || !/^\d+\./.test(version) || !/^\d+$/.test(String(prior)) || !Number.isSafeInteger(Number(prior))) {
-    throw new ConnectionActionError('Could not verify the production MySQL version or query time limit.');
+  if (!/^\d+(?:\.\d+)?$/.test(String(prior)) || Number(prior) > Number.MAX_SAFE_INTEGER) {
+    throw new ConnectionActionError('Could not verify the production query time limit.');
   }
   let loginRoles: string | undefined;
-  if (parseInt(version, 10) >= 8) {
+  if (maria || major >= 8) {
     const roles = (await mysqlBootstrapRows(core, 'SELECT CURRENT_ROLE()', 1))[0]?.[0];
-    if (typeof roles !== 'string' || !roles) throw new ConnectionActionError('Could not verify active MySQL roles at login.');
-    loginRoles = roles;
+    if (maria ? roles !== null && typeof roles !== 'string' : typeof roles !== 'string' || !roles) {
+      throw new ConnectionActionError(`Could not verify active ${maria ? 'MariaDB' : 'MySQL'} roles at login.`);
+    }
+    loginRoles = roles as string | null || 'NONE';
   }
   const timeoutMs = (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 3600 ? seconds : 30) * 1000;
-  const cap = Math.min(Number(prior) || timeoutMs, timeoutMs);
-  if (Number(prior) !== cap) await core.promise().query(`SET SESSION max_execution_time = ${cap}`);
+  const cap = Math.min(Number(prior) || Infinity, timeoutMs / limit.unit);
+  if (Number(prior) !== cap) await core.promise().query(`SET SESSION ${limit.name} = ${cap}`);
   const reporting = mysqlProductionAccess(cfg) === 'read';
   if (reporting) await core.promise().query('SET SESSION TRANSACTION READ ONLY');
-  const readOnly = parseInt(version, 10) >= 8 ? 'transaction_read_only' : 'tx_read_only';
-  const [check] = await mysqlBootstrapRows(core,
-    `SELECT @@SESSION.max_execution_time, @@SESSION.${readOnly}, CONNECTION_ID(), @@server_uuid`, 4);
+  const [check] = await mysqlBootstrapRows(core, `SELECT @@SESSION.${limit.name}, @@SESSION.${readOnly}, CONNECTION_ID(), ${serverIdentity}`, 4);
   if (!check || Number(check[0]) !== cap || (reporting && Number(check[1]) !== 1) ||
       check[2] !== thread || check[3] !== uuid) {
     throw new MySqlSessionMismatchError('The production MySQL session did not retain its query limits, access mode or backend. Check proxy routing.');
   }
-  return { account: { role, loginRoles }, timeoutMs, uuid, reporting };
+  // Let MariaDB's own limit act first: it undoes the statement and keeps the session, which closing the connection cannot do.
+  return { account: { role, loginRoles }, timeoutMs: timeoutMs + (maria ? 2_000 : 0), uuid, reporting };
 }
 
 /** Open a session. `onLost` fires if the connection drops later, so the caller can forget it. */
