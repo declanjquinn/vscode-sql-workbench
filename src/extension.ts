@@ -15,7 +15,7 @@ import { schemas, tables, columns, columnNames, tableNames, editTarget, applyEdi
   recordRoutineRollback, statementCompletionUnknown, currentCatalogSnapshot, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from './drivers.ts';
 import type { Column, ConnConfig, Driver, ObjectDetail, Result } from './drivers.ts';
 import { splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, endsPostgresTransaction, postgresEncodingCommand, readsOnly, setsSession, requiresPostgresSessionAffinity,
-  requiresProductionConfirmation, mayWriteNontransactionally, mysqlAutocommitWrite, mysqlRecoveryStatement, partialEffectsStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
+  requiresProductionConfirmation, mayWriteNontransactionally, mysqlAutocommitWrite, mysqlTableLock, mysqlRecoveryStatement, partialEffectsStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
 import type { EditTarget, QueryMarker } from './sql.ts';
 import { connectionTarget, endpointTarget, hasMySqlCancellationRoute, hasPostgresSessionAffinity, matchesQueryBinding, mysqlProductionAccess, mysqlReadOnlyMessage, requireMySqlUserStatement, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
   canRollbackPostgresSession, postgresIsolationRequired, requirePostgresUserStatement, commandMessage, displayLabel, displayName, displaySql, hasHiddenNameChars, mysqlGridProofRequired, hasMySqlCancellationChoice } from './operation-target.ts';
@@ -81,6 +81,10 @@ const implicitCommitWarning = 'This statement may implicitly commit earlier unco
 const closeOnStopWarning = 'Stop and the time limit can only close this SQL session. The server may still finish and commit this statement.';
 const transactionRequired = 'This write would commit even if you stop it or it times out, because Stop can only close this SQL session. ' +
   'Run START TRANSACTION first, then this statement, then COMMIT or ROLLBACK. On a direct or verified route you can instead choose Verified cancellation routing in Edit Connection.';
+const pendingLabels = { open: 'Open transaction', unknown: 'Transaction may be open', locked: 'Tables locked' };
+const pendingAdvice = (state: keyof typeof pendingLabels) => state === 'locked'
+  ? 'This SQL session holds table locks that block other sessions, and may have uncommitted changes. Run UNLOCK TABLES, and COMMIT or ROLLBACK if you changed data.'
+  : 'Its changes are not committed and it can hold locks that block other sessions. Run COMMIT or ROLLBACK.';
 const mysqlSchemaOnSessionNotice = 'Performance Schema cannot show this SQL session to another connection, so its database was read on the session itself. ' +
   'The previous statement\'s ROW_COUNT() and FOUND_ROWS(), and on MySQL its warnings, are no longer available.';
 const productionGridLimit = 12;
@@ -210,12 +214,18 @@ export function activate(ctx: vscode.ExtensionContext) {
   };
   // SQL sessions that ran statements, so an open transaction stays visible after its script ends or another editor is active.
   const transactionSessions = new Map<EditorQueryScope | string, { cfg: ConnConfig; driver: Driver; uri: string }>();
+  const tableLocks = new WeakMap<Driver, 'tables' | 'global'>();
+  const recordTableLock = (driver: Driver, sql: string, engine: ConnConfig['engine']) => {
+    const lock = mysqlTableLock(sql, engine);
+    if (lock === 'released' || !lock && tableLocks.get(driver) === 'tables' && transactionStart(sql, engine)) tableLocks.delete(driver);
+    else if (lock && tableLocks.get(driver) !== 'global') tableLocks.set(driver, lock);
+  };
   const pendingTransactions = () => {
-    const pending = new Map<EditorQueryScope | string, { state: 'open' | 'unknown'; uri: string }>();
+    const pending = new Map<EditorQueryScope | string, { state: 'open' | 'unknown' | 'locked'; uri: string }>();
     for (const [key, { cfg, driver, uri }] of transactionSessions) {
       if (!conns.isCurrentSession(cfg, driver, typeof key === 'string' ? undefined : key)) { transactionSessions.delete(key); continue; }
-      const state = driver.transactionState;
-      if (state === 'open' || state === 'unknown') pending.set(key, { state, uri });
+      const state = tableLocks.has(driver) ? 'locked' : driver.transactionState;
+      if (state === 'open' || state === 'unknown' || state === 'locked') pending.set(key, { state, uri });
     }
     return pending;
   };
@@ -468,10 +478,10 @@ export function activate(ctx: vscode.ExtensionContext) {
     const pending = pendingTransactions();
     const own = cfg && pending.get(scope ?? cfg.id);
     const [other] = own ? [] : pending.values();
-    const transaction = own ? own.state === 'open' ? 'Open transaction' : 'Transaction may be open' : other && 'Open transaction in another SQL session';
+    const transaction = own ? pendingLabels[own.state] : other && `${pendingLabels[other.state === 'unknown' ? 'open' : other.state]} in another SQL session`;
     const transactionText = transaction ? ` · $(warning) ${transaction}` : '';
-    const transactionTip = own ? `\n${transaction}. Its changes are not committed and it can hold locks. Run COMMIT or ROLLBACK.`
-      : other ? `\n${transaction}. Return to ${displayName(other.uri)} and run COMMIT or ROLLBACK.` : '';
+    const transactionTip = own ? `\n${transaction}. ${pendingAdvice(own.state)}`
+      : other ? `\n${transaction}. Return to ${displayName(other.uri)} and run ${other.state === 'locked' ? 'UNLOCK TABLES' : 'COMMIT or ROLLBACK'}.` : '';
     // Production already uses the warning colour, so an open transaction there needs a different one.
     const background = cfg?.production ? own ? 'error' : 'warning' : transaction && 'warning';
     status.backgroundColor = background ? new vscode.ThemeColor(`statusBarItem.${background}Background`) : undefined;
@@ -1559,6 +1569,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         const { ok, set, completed } = await runStatement(job, approved, d, sql, `Result ${sets.length + 1}`, scope, rowLimit, remaining, preview, verifyDocument, historySensitive);
         recordSharedTransaction(d, cfg.engine, sql, doc, scope, ok, completed);
         transactionSessions.set(scope ?? cfg.id, { cfg, driver: d, uri: doc.uri.toString() });
+        if (ok) recordTableLock(d, sql, cfg.engine);
         ran = true;
         if (sets.length && (setsSession(sql, cfg.engine) || !readsOnly(sql, cfg.engine))) {
           for (const previous of sets) {
@@ -1579,8 +1590,8 @@ export function activate(ctx: vscode.ExtensionContext) {
         // PostgreSQL reports its status only after the error. Wait for it, unless Stop ended the run.
         if (cfg.engine === 'postgres' && d.transactionState === 'unknown' && !job.stopped) await readTransactionStatus(job, cfg, d).catch(() => {});
         const left = pendingTransactions().get(scope ?? cfg.id);
-        if (left) void vscode.window.showWarningMessage(`${displayName(cfg.name)}: the run ended early and its transaction ${left.state === 'open' ? 'is' : 'may be'} still open. ` +
-          'Its changes are not committed and it can hold locks that block other sessions. Run COMMIT or ROLLBACK.');
+        if (left) void vscode.window.showWarningMessage(`${displayName(cfg.name)}: the run ended early and its ` +
+          `${left.state === 'locked' ? 'table locks are' : `transaction ${left.state === 'open' ? 'is' : 'may be'}`} still ${left.state === 'locked' ? 'held' : 'open'}. ${pendingAdvice(left.state)}`);
       }
       for (const set of sets) ensureOwnedResult(set);
       live = sets.filter(canRetainResult);

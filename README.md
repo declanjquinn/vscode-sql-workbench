@@ -182,6 +182,12 @@ script whose statement boundaries are uncertain, for example after a stored prog
   cancelled a confirmation or you pressed Stop, leaves its transaction open and says so. The extension never commits
   or rolls it back for you. MySQL and MariaDB errors carry no transaction status, so after an error that may have
   ended the transaction the status bar says *Transaction may be open* until the next successful statement.
+  After `LOCK TABLES` or `FLUSH TABLES … WITH READ LOCK` it says *Tables locked* until `UNLOCK TABLES` or the end of
+  the session. `GET_LOCK`, `HANDLER`, `LOCK INSTANCE` and `BACKUP` locks are not tracked.
+- **Lost networks.** If the network disappears without closing the connection (a sleeping laptop, a dropped VPN), a
+  MySQL/MariaDB server keeps the session, its open transaction and its locks until its own `wait_timeout` or TCP
+  keepalive ends it, which can take hours. Commit or roll back before leaving. To shorten it for one session, run
+  `SET SESSION wait_timeout = <seconds>`, which also ends that session after the same idle time while connected.
 - **Sessions.** SQL files without a bound target share one session per connection. A *Shared SQL session* note in
   confirmations shows that other editors share its transaction. A query tab opened from the Schemas view (New Query,
   Select Rows) is bound to a connection and schema by a `-- SQL Workbench bound query <token>` line and gets its own

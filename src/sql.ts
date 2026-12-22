@@ -865,6 +865,22 @@ export function mayImplicitlyCommit(sql: string, dialect: Dialect): boolean {
     first === 'shutdown' && dialect === 'mariadb';
 }
 
+/** Table locks a statement takes on its own session. They outlive the statement, and the server never reports them in its status. */
+export function mysqlTableLock(sql: string, dialect: Dialect): 'tables' | 'global' | 'released' | undefined {
+  if (dialect === 'postgres') return;
+  const words = lexSql(sql, dialect).tokens.filter(token => !isSymbol(token, ';')).map(token => token.kind === 'word' ? token.lower : '');
+  const [first, second] = words;
+  if (first === 'unlock' && /^tables?$/.test(second)) return 'released';
+  if (first === 'lock' && /^tables?$/.test(second)) return 'tables';
+  if (first !== 'flush') return;
+  const at = words.findIndex(word => /^tables?$/.test(word));
+  if (at < 1 || at > 2) return;
+  const ending = words.slice(at + 1).join(' ');
+  // Without a table list this stops writes on the whole server, and unlike LOCK TABLES a new transaction does not end it.
+  if (/^with read lock\b/.test(ending)) return 'global';
+  if (/ (?:with read lock|for export)$/.test(ending)) return 'tables';
+}
+
 const conditionWords = new Set(['and', 'or', 'xor', 'not', 'true', 'false', 'null', 'is', 'in', 'like', 'between', 'div', 'mod', 'unknown']);
 
 /** Whether a condition, or one side of an OR in it, holds for a whole table: it names no column, or compares one to itself. */

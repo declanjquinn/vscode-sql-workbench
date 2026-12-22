@@ -3406,6 +3406,34 @@ test('an open transaction on another connection is visible from the active edito
   assert.match(state.status.tooltip, /Return to untitled:first\.sql and run COMMIT or ROLLBACK/);
 });
 
+test('table locks stay visible until they are released', async () => {
+  const cfg = writeProfile({ engine: 'mysql', port: 3306, production: false });
+  await activateFresh({ profiles: [cfg] });
+  state.transactionState = 'idle';
+  const run = sql => recordWarnings(() => true, () => runSql(sql));
+  const locked = /\$\(warning\) Tables locked$/;
+  for (const [lock, transactionEndsIt] of [['LOCK TABLES t WRITE', true], ['FLUSH TABLES WITH READ LOCK', false]]) {
+    await run(lock);
+    assert.match(state.status.text, locked);
+    assert.match(state.status.tooltip, /block other sessions.*Run UNLOCK TABLES/);
+    await run('SELECT * FROM t');
+    assert.match(state.status.text, locked);
+    await run('START TRANSACTION');
+    assert.equal(locked.test(state.status.text), !transactionEndsIt);
+    await run('UNLOCK TABLES');
+    assert.doesNotMatch(state.status.text, /locked/);
+  }
+  // A lock that was not granted is not reported, and a script that fails after taking one says so.
+  const failure = Object.assign(new Error('Lock wait timeout exceeded'), { errno: 1205, code: 'ER_LOCK_WAIT_TIMEOUT', sqlState: 'HY000' });
+  state.queryFailure = { sql: 'LOCK TABLES t WRITE', error: failure };
+  await run('LOCK TABLES t WRITE');
+  assert.doesNotMatch(state.status.text, /locked/);
+  state.queryFailure = { sql: 'DELETE FROM t', error: failure };
+  const { notices } = await run('LOCK TABLES t WRITE;\nDELETE FROM t;\nUNLOCK TABLES');
+  assert.equal(notices.filter(text => /table locks are still held.*Run UNLOCK TABLES/.test(text)).length, 1);
+  assert.match(state.status.text, locked);
+});
+
 test('development profiles confirm each high-risk statement with its target, and nothing else', async () => {
   await activateFresh();
   const { window } = state.vscode;

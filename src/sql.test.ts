@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { splitStatements, splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, triggerSqlPreview, isSelect, isEditableSelect, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, postgresEncodingCommand, requiresPostgresSessionAffinity,
-  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason, mysqlAutocommitWrite } from './sql.ts';
+  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason, mysqlAutocommitWrite, mysqlTableLock } from './sql.ts';
 import type { Dialect } from './sql.ts';
 
 const texts = (sql: string, d: Dialect) => splitStatements(sql, d).map(s => s.text);
@@ -818,4 +818,18 @@ test('production MySQL and MariaDB confirm and track partial effects for unverif
 test('only full non-chaining PostgreSQL transaction endings qualify for bound session recovery', () => {
   for (const sql of ['COMMIT', 'END WORK;', 'ROLLBACK TRANSACTION AND NO CHAIN', '-- local\nABORT']) assert.ok(endsPostgresTransaction(sql), sql);
   for (const sql of ['COMMIT AND CHAIN', 'SAVEPOINT s', 'ROLLBACK TO s', "ROLLBACK PREPARED 't'", 'COMMIT; SELECT 1']) assert.ok(!endsPostgresTransaction(sql), sql);
+});
+
+test('table locks that outlive their statement are recognised', () => {
+  for (const dialect of ['mysql', 'mariadb'] as const) {
+    for (const [sql, expected] of [
+      ['LOCK TABLES t WRITE', 'tables'], ['/* note */ lock table `t` READ, u AS x WRITE;', 'tables'],
+      ['FLUSH TABLES WITH READ LOCK', 'global'], ['FLUSH NO_WRITE_TO_BINLOG TABLES WITH READ LOCK;', 'global'], ['FLUSH LOCAL TABLE WITH READ LOCK', 'global'],
+      ['FLUSH TABLES t, `with` WITH READ LOCK', 'tables'], ['FLUSH TABLES t FOR EXPORT', 'tables'],
+      ['UNLOCK TABLES', 'released'], ['-- done\nunlock table;', 'released'],
+      ['FLUSH TABLES', undefined], ['FLUSH TABLES t', undefined], ['FLUSH PRIVILEGES', undefined], ['LOCK INSTANCE FOR BACKUP', undefined],
+      ["SELECT 'LOCK TABLES t WRITE'", undefined], ['COMMIT', undefined],
+    ] as const) assert.equal(mysqlTableLock(sql, dialect), expected, sql);
+  }
+  assert.equal(mysqlTableLock('LOCK TABLE t', 'postgres'), undefined);
 });
