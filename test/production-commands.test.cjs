@@ -129,7 +129,7 @@ const vscodeFixture = fixture(`
 `);
 
 const navigatorFixture = fixture(`
-  export { errText, connectionErrorText, lockWaitSeconds } from '${pathToFileURL(resolve(__dirname, '../src/navigator.ts')).href}';
+  export { errText, connectionErrorText, lockWaitSeconds, productionIdleMinutes } from '${pathToFileURL(resolve(__dirname, '../src/navigator.ts')).href}';
   import { ResultBuffer } from '${pathToFileURL(resolve(__dirname, '../src/result-budget.ts')).href}';
   import { postgresIsolationApproval, sameRetainedTarget } from '${pathToFileURL(resolve(__dirname, '../src/operation-target.ts')).href}';
   const state = globalThis.__productionCommandsTest;
@@ -288,6 +288,10 @@ const navigatorFixture = fixture(`
       if (message || lost) throw new Error([message, lost && 'The connection was lost.'].filter(Boolean).join('\\n'));
     }
     reconnect() { return false; }
+    touch() {}
+    closeIdleMetadata() {}
+    idleProductionSessions(limit) { state.idleLimit = limit; return [...this.sharedDrivers].map(([key, driver]) => ({ key, driver })); }
+    closeIdle(key, _driver, notify) { this.sharedDrivers.delete(key); state.idleClosed.push({ key, notify }); }
     async setActive(profile) { state.activeProfile = profile.id; state.targetChanged(); }
     async syncSchema() { state.syncedSchema++; }
     recordSchema(cfg, schema) { this.defaults.set(cfg.id, schema); state.targetChanged(); }
@@ -491,6 +495,7 @@ async function activateFresh({ profiles, active = 'mock', workspace, web = false
   state.connectionTestFailure = undefined;
   state.sessionWarning = undefined;
   state.savedProfiles = [];
+  state.idleClosed = [];
   state.rowsByStatement = new Map();
   state.raw = undefined;
   state.source = undefined;
@@ -3432,6 +3437,69 @@ test('table locks stay visible until they are released', async () => {
   const { notices } = await run('LOCK TABLES t WRITE;\nDELETE FROM t;\nUNLOCK TABLES');
   assert.equal(notices.filter(text => /table locks are still held.*Run UNLOCK TABLES/.test(text)).length, 1);
   assert.match(state.status.text, locked);
+});
+
+test('an idle production session closes only when nothing but plain reads would be lost silently', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const start = async () => {
+    await activateFresh({ profiles: [writeProfile({ engine: 'mysql', port: 3306, production: true })] });
+    state.transactionState = 'idle';
+  };
+  const idle = () => { t.mock.timers.tick(15_000); return state.idleClosed.splice(0); };
+  const run = sql => recordWarnings(() => true, () => runSql(sql));
+
+  await start();
+  await run('SELECT * FROM t');
+  assert.deepEqual(idle(), [{ key: 'mock', notify: false }]);
+  assert.equal(state.idleLimit, 15 * 60_000);
+  for (const sql of ['USE shop', 'SET @a = 1', 'CREATE TEMPORARY TABLE x (id INT)', 'SELECT my_function()']) {
+    await start();
+    await run(sql);
+    assert.deepEqual(idle(), [{ key: 'mock', notify: true }], sql);
+  }
+  for (const sql of ['LOCK TABLES t WRITE', 'FLUSH TABLES WITH READ LOCK', "SELECT GET_LOCK('job', 1)"]) {
+    await start();
+    await run(sql);
+    assert.deepEqual(idle(), [], sql);
+  }
+  await start();
+  await run('LOCK TABLES t WRITE');
+  await run('UNLOCK TABLES');
+  assert.equal(idle().length, 1);
+});
+
+test('an idle production session stays open for unapplied grid edits and running commands', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  await activateFresh({ profiles: [writeProfile({ engine: 'mysql', port: 3306, production: true })] });
+  state.transactionState = 'idle';
+  await runSql('SELECT id, name FROM t');
+  assert.ok(!state.results.sets[0].readOnly, state.results.sets[0].readOnly);
+  await state.results.onMessage({ type: 'dirty', value: true });
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(state.idleClosed, []);
+  assert.ok(!state.results.sets[0].readOnly);
+  await state.results.onMessage({ type: 'dirty', value: false });
+
+  // The confirmation of a running command names a session it already chose.
+  let waiting;
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  const asked = new Promise(resolve => {
+    window.showWarningMessage = (_message, _options, button) => button && new Promise(answer => { waiting = answer; resolve(); });
+  });
+  const running = runSql('DELETE FROM t');
+  await asked;
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(state.idleClosed, []);
+  waiting(undefined);
+  await running;
+  window.showWarningMessage = warning;
+
+  t.mock.timers.tick(15_000);
+  assert.equal(state.idleClosed.length, 1);
+  assert.match(state.results.sets[0].readOnly, /was idle, so it was closed/);
+  await state.results.onMessage({ type: 'refresh', id: state.results.sets[0].id, dirty: false });
+  assert.match(state.errors.at(-1), /was idle, so it was closed\. Run the query again\./);
 });
 
 test('development profiles confirm each high-risk statement with its target, and nothing else', async () => {

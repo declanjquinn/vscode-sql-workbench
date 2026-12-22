@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { splitStatements, splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, triggerSqlPreview, isSelect, isEditableSelect, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, postgresEncodingCommand, requiresPostgresSessionAffinity,
-  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason, mysqlAutocommitWrite, mysqlTableLock } from './sql.ts';
+  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason, mysqlAutocommitWrite, mysqlTableLock, holdsSession } from './sql.ts';
 import type { Dialect } from './sql.ts';
 
 const texts = (sql: string, d: Dialect) => splitStatements(sql, d).map(s => s.text);
@@ -832,4 +832,12 @@ test('table locks that outlive their statement are recognised', () => {
     ] as const) assert.equal(mysqlTableLock(sql, dialect), expected, sql);
   }
   assert.equal(mysqlTableLock('LOCK TABLE t', 'postgres'), undefined);
+});
+
+test('statements that leave a named lock or similar on their session are recognised', () => {
+  for (const sql of ["SELECT GET_LOCK('job', 10)", "DO get_lock ('job', 10)", 'HANDLER t OPEN', "XA START 'x'", 'LOCK INSTANCE FOR BACKUP', 'BACKUP STAGE START',
+    "/*!50000 SELECT GET_LOCK('job', 10) */"]) assert.ok(holdsSession(sql, 'mysql'), sql);
+  for (const sql of ["SELECT 'GET_LOCK(1)'", 'SELECT get_lock FROM t', 'LOCK TABLES t WRITE', 'SELECT * FROM t', 'DELETE FROM t WHERE id = 1']) assert.ok(!holdsSession(sql, 'mysql'), sql);
+  for (const sql of ['SELECT pg_advisory_lock(1)', 'SELECT pg_catalog.pg_try_advisory_lock_shared(1)', 'LISTEN jobs']) assert.ok(holdsSession(sql, 'postgres'), sql);
+  for (const sql of ['SELECT pg_advisory_xact_lock(1)', 'SELECT 1', 'NOTIFY jobs']) assert.ok(!holdsSession(sql, 'postgres'), sql);
 });

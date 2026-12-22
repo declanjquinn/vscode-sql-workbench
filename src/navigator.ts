@@ -64,6 +64,11 @@ export const lockWaitSeconds = () => {
   const seconds = vscode.workspace.getConfiguration('dbClient').get<number>('lockWaitTimeout', 10);
   return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : 10;
 };
+/** Minutes before an unused production session closes. 0 keeps it open. */
+export const productionIdleMinutes = () => {
+  const minutes = vscode.workspace.getConfiguration('dbClient').get<number>('productionIdleMinutes', 15);
+  return Number.isFinite(minutes) && minutes >= 0 ? minutes : 15;
+};
 const productionTimeout = () => vscode.workspace.getConfiguration('dbClient').get<number>('mysqlProductionTimeoutSeconds', 30);
 
 /** Saved connections, their passwords (SecretStorage) and their open sessions. */
@@ -81,12 +86,16 @@ export class Connections {
   private sessions = new Map<string, Session>();
   private querySessions = new Map<QueryScope, Promise<Driver>>();
   private openSessions = new WeakMap<Driver, Promise<Driver>>();
+  /** When each open session last ran something. Wall-clock time, so time the computer spent asleep counts. */
+  private lastUsed = new WeakMap<Promise<Driver>, { driver: Driver; at: number }>();
   private metadataSessions = new Map<string, { cfg: ConnConfig; driver: Promise<Driver> }>();
   private metadataQueues = new Map<string, { tail: Promise<unknown>; size: number }>();
   private reachability = new Map<string, Reachability>();
   private disconnected = new Set<string>();
   /** Connection ids and query tabs whose SQL session dropped after it was open. */
   private lost = new Set<string | QueryScope>();
+  /** The part of `lost` that SQL Workbench closed itself because the session was idle. */
+  private closedIdle = new Set<string | QueryScope>();
   private uncertain = new Map<string, UnknownOutcome>();
   private uncertainShared = new Map<string, UnknownOutcome>();
   private uncertainQueries = new WeakMap<QueryScope, UnknownOutcome>();
@@ -189,8 +198,10 @@ export class Connections {
   checkLost(key: string | QueryScope) {
     const shared = typeof key === 'string';
     const id = shared ? key : key.cfg.id;
+    const idle = this.closedIdle.delete(key);
     const loss = this.lost.delete(key)
-      ? 'The connection was lost. Its transaction and session settings cannot carry over to a new session. Check what was committed and which schema is selected, then run again.'
+      ? idle ? 'SQL Workbench closed this production session because it was idle. No transaction was open. Its temporary tables, variables and session settings are gone. Check the selected schema, then run again.'
+      : 'The connection was lost. Its transaction and session settings cannot carry over to a new session. Check what was committed and which schema is selected, then run again.'
       : undefined;
     const fallback = this.uncertain.get(id);
     const session = shared ? this.uncertainShared.get(key) : this.uncertainQueries.get(key);
@@ -270,6 +281,7 @@ export class Connections {
       mine.driver.then(d => {
         if (this.sessions.get(cfg.id) !== mine) return;
         this.openSessions.set(d, mine.driver);
+        this.lastUsed.set(mine.driver, { driver: d, at: Date.now() });
         mine.connected = true;
         this.reachability.set(cfg.id, 'reachable');
         if (schema !== undefined) this.defaults.set(cfg.id, schema);
@@ -330,6 +342,7 @@ export class Connections {
     this.querySessions.set(scope, session);
     void session.then(d => {
       this.openSessions.set(d, session);
+      this.lastUsed.set(session, { driver: d, at: Date.now() });
       ready = true;
     }, forget);
     return session;
@@ -384,9 +397,63 @@ export class Connections {
       try { return await action(); }
       finally {
         this.running.delete(driver);
+        this.touch(driver);
         finished();
       }
     });
+  }
+
+  /** Restart a SQL session's idle time. */
+  touch(driver: Driver) {
+    const session = this.openSessions.get(driver);
+    if (session) this.lastUsed.set(session, { driver, at: Date.now() });
+  }
+
+  private idleDriver(session: Promise<Driver>, limit: number) {
+    const last = this.lastUsed.get(session);
+    return last && Date.now() - last.at >= limit && !last.driver.busy && !this.running.has(last.driver) ? last.driver : undefined;
+  }
+
+  /** Production SQL sessions unused for `limit` milliseconds whose server last reported autocommit on and no open transaction.
+   * With autocommit off a new session would commit each write by itself, so those stay open like an unknown state does. */
+  idleProductionSessions(limit: number) {
+    const idle: { key: string | QueryScope; driver: Driver }[] = [];
+    const sessions = [...[...this.sessions].map(([id, { cfg, driver }]) => [id, cfg, driver] as const),
+      ...[...this.querySessions].map(([scope, driver]) => [scope, scope.cfg, driver] as const)];
+    for (const [key, cfg, session] of sessions) {
+      const driver = cfg.production === false ? undefined : this.idleDriver(session, limit);
+      if (driver?.transactionState === 'idle') idle.push({ key, driver });
+    }
+    return idle;
+  }
+
+  /** Close one session from `idleProductionSessions`. `notify` makes the next run on it stop once and say what was lost. */
+  closeIdle(key: string | QueryScope, driver: Driver, notify: boolean) {
+    const session = this.openSessions.get(driver);
+    if (typeof key === 'string') {
+      if (!session || this.sessions.get(key)?.driver !== session) return;
+      this.sessions.delete(key);
+      if (notify) this.defaults.delete(key);
+    } else {
+      if (!session || this.querySessions.get(key) !== session) return;
+      this.querySessions.delete(key);
+      key.sessionSchema = undefined;
+    }
+    if (notify) {
+      this.lost.add(key);
+      this.closedIdle.add(key);
+    }
+    void this.retire(key, session).catch(() => {});
+    this.changed.fire();
+  }
+
+  /** Metadata sessions hold no user state, and the next catalog request opens a new one. */
+  closeIdleMetadata(limit: number) {
+    for (const [id, { cfg, driver }] of this.metadataSessions) {
+      if (cfg.production === false || this.metadataQueues.has(id) || !this.idleDriver(driver, limit)) continue;
+      this.metadataSessions.delete(id);
+      void this.retire(id, driver).catch(() => {});
+    }
   }
 
   private retire(key: string | QueryScope, session: Promise<Driver>) {
@@ -478,6 +545,8 @@ export class Connections {
       return result;
     });
     queue.tail = task.catch(() => {}).finally(() => {
+      const session = this.metadataSessions.get(cfg.id)?.driver;
+      void session?.then(driver => { this.lastUsed.set(session, { driver, at: Date.now() }); }, () => {});
       if (--queue.size === 0 && this.metadataQueues.get(cfg.id) === queue) this.metadataQueues.delete(cfg.id);
     });
     try { return await waitForSession(task, signal); }
@@ -491,7 +560,10 @@ export class Connections {
     const session = this.querySessions.get(scope);
     this.querySessions.delete(scope);
     scope.sessionSchema = undefined;
-    if (!preserveLoss) this.lost.delete(scope);
+    if (!preserveLoss) {
+      this.lost.delete(scope);
+      this.closedIdle.delete(scope);
+    }
     if (session) await this.retire(scope, session);
     else await [...this.closing.values()].find(close => close.key === scope)?.done;
   }
@@ -667,7 +739,10 @@ export class Connections {
     this.recordSchema(cfg, s);
   }
   async disconnect(id: string, preserveLoss = false) {
-    if (!preserveLoss) this.lost.delete(id);
+    if (!preserveLoss) {
+      this.lost.delete(id);
+      this.closedIdle.delete(id);
+    }
     const session = this.sessions.get(id);
     if (preserveLoss && session?.connected) this.lost.add(id);
     if (session) this.drop(id, session);

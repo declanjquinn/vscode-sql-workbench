@@ -365,6 +365,14 @@
           "scope": "machine",
           "description": "Production MySQL and MariaDB statement timeout in seconds for new sessions. Caps eligible SELECTs on MySQL and all statements on MariaDB, and requests Stop for longer editor statements. A disconnected statement outside a transaction may still commit."
         },
+        "dbClient.productionIdleMinutes": {
+          "type": "integer",
+          "default": 15,
+          "minimum": 0,
+          "maximum": 1440,
+          "scope": "machine",
+          "description": "Minutes before an unused production SQL session closes itself. Sessions stay open while they have an open transaction, autocommit off, table or named locks, or unapplied grid edits. 0 keeps every session open."
+        },
         "dbClient.recordProductionSql": {
           "type": "boolean",
           "default": false,

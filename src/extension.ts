@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { Connections, Navigator, ObjectInfo, promptConnection, reviseConnection, errText, connectionErrorText, lockWaitSeconds } from './navigator.ts';
+import { Connections, Navigator, ObjectInfo, promptConnection, reviseConnection, errText, connectionErrorText, lockWaitSeconds, productionIdleMinutes } from './navigator.ts';
 import type { Node, QueryScope } from './navigator.ts';
 import { ConnectionActionError, MySqlSessionUnavailableError } from './connection-error.ts';
 import { unverifiedStorageUri } from './private-file.ts';
@@ -15,7 +15,7 @@ import { schemas, tables, columns, columnNames, tableNames, editTarget, applyEdi
   recordRoutineRollback, statementCompletionUnknown, currentCatalogSnapshot, inspectGridApply, mysqlTimestampProjected, readMySqlTimestampOffset, fixedQuery, queryCommand, GridApplyDeadlineError } from './drivers.ts';
 import type { Column, ConnConfig, Driver, ObjectDetail, Result } from './drivers.ts';
 import { splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, endsPostgresTransaction, postgresEncodingCommand, readsOnly, setsSession, requiresPostgresSessionAffinity,
-  requiresProductionConfirmation, mayWriteNontransactionally, mysqlAutocommitWrite, mysqlTableLock, mysqlRecoveryStatement, partialEffectsStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
+  requiresProductionConfirmation, mayWriteNontransactionally, mysqlAutocommitWrite, mysqlTableLock, holdsSession, mysqlRecoveryStatement, partialEffectsStatement, selectFrom, buildEdits, show, toCsv, incompleteDeleteProjection, queryMarkerScan, sameQueryMarkers, highRiskReason } from './sql.ts';
 import type { EditTarget, QueryMarker } from './sql.ts';
 import { connectionTarget, endpointTarget, hasMySqlCancellationRoute, hasPostgresSessionAffinity, matchesQueryBinding, mysqlProductionAccess, mysqlReadOnlyMessage, requireMySqlUserStatement, postgresAffinityRequired, requireBoundPostgresSchema, sameRetainedTarget, targetLabel,
   canRollbackPostgresSession, postgresIsolationRequired, requirePostgresUserStatement, commandMessage, displayLabel, displayName, displaySql, hasHiddenNameChars, mysqlGridProofRequired, hasMySqlCancellationChoice } from './operation-target.ts';
@@ -220,6 +220,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (lock === 'released' || !lock && tableLocks.get(driver) === 'tables' && transactionStart(sql, engine)) tableLocks.delete(driver);
     else if (lock && tableLocks.get(driver) !== 'global') tableLocks.set(driver, lock);
   };
+  // Sessions an idle close would take something from. `kept` ones hold a lock or similar and stay open. `changed` ones may
+  // have temporary tables, variables or settings, so the next run stops once and says they are gone.
+  const keptSessions = new WeakSet<Driver>(), changedSessions = new WeakSet<Driver>();
+  const recordSessionState = (driver: Driver, sql: string, engine: ConnConfig['engine']) => {
+    if (holdsSession(sql, engine)) keptSessions.add(driver);
+    if (setsSession(sql, engine) || !readsOnly(sql, engine) && !isTransactionControl(sql, engine)) changedSessions.add(driver);
+  };
   const pendingTransactions = () => {
     const pending = new Map<EditorQueryScope | string, { state: 'open' | 'unknown' | 'locked'; uri: string }>();
     for (const [key, { cfg, driver, uri }] of transactionSessions) {
@@ -386,6 +393,27 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
     return conns.closeQuery(scope);
   };
+  const idleClosed = new WeakSet<Driver>();
+  const idleClosedReason = 'This production session was idle, so it was closed. Run the query again';
+  /** Close production sessions nobody has used for a while, but never one with unfinished work. */
+  const closeIdleSessions = () => {
+    const limit = productionIdleMinutes() * 60_000;
+    // A running command may be waiting on a confirmation for a session it already chose.
+    if (!limit || execution) return;
+    conns.closeIdleMetadata(limit);
+    for (const { key, driver } of conns.idleProductionSessions(limit)) {
+      const grids = live.filter(set => set.driver === driver && set.target);
+      if (tableLocks.has(driver) || keptSessions.has(driver) || dirty && grids.length) continue;
+      const changed = changedSessions.has(driver);
+      for (const set of grids) finishGrid(live.indexOf(set), set, `${idleClosedReason} before editing.`, true);
+      idleClosed.add(driver);
+      conns.closeIdle(key, driver, changed);
+      // Nothing was lost, so a later reload has nothing to report either.
+      if (!changed) void (typeof key === 'string' ? recordUsed(usedProfiles, key, false) : forgetUsedToken((key as EditorQueryScope).token)).catch(() => {});
+    }
+  };
+  const idleTimer = setInterval(closeIdleSessions, 15_000).unref();
+  ctx.subscriptions.push({ dispose: () => clearInterval(idleTimer) });
   const queryTarget = (doc: vscode.TextDocument): QueryTarget => {
     const scope = queryScopes.get(doc);
     const binding = queryBindings.get(doc.uri.toString());
@@ -1557,6 +1585,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         try {
           verifyDocument();
           approved = await approveStatement(job, cfg, d, scope, sql, false, doc, historySensitive);
+          conns.touch(d);
         } catch (e) {
           // Earlier statements already ran: show their results, and record why this one did not.
           if (!ran) throw e;
@@ -1570,6 +1599,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         recordSharedTransaction(d, cfg.engine, sql, doc, scope, ok, completed);
         transactionSessions.set(scope ?? cfg.id, { cfg, driver: d, uri: doc.uri.toString() });
         if (ok) recordTableLock(d, sql, cfg.engine);
+        recordSessionState(d, sql, cfg.engine);
         ran = true;
         if (sets.length && (setsSession(sql, cfg.engine) || !readsOnly(sql, cfg.engine))) {
           for (const previous of sets) {
@@ -1610,6 +1640,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       await withExecution(async job => {
         if (!original || !live.includes(original)) return;
         const { cfg, driver, scope, tablePreview, grid } = original;
+        if (idleClosed.has(driver)) throw new GridReviewError(`${idleClosedReason}.`);
         checkExecutionProfile(cfg);
         if (hasEdits && !(await confirm('Discard the unapplied edits in this result?', 'Discard'))) return;
         await checkSessionLoss(cfg, scope);
@@ -2037,6 +2068,7 @@ export function activate(ctx: vscode.ExtensionContext) {
           }
           await databaseAction(n.cfg, withRunningDriver(job, n.cfg, d, () => d.setSchema(n.schema)),
             'Could not select schema. Check that it exists and the login can access it.', job.stop.signal);
+          changedSessions.add(d);
           return true;
         });
         if (!changed) return;

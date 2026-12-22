@@ -865,6 +865,17 @@ export function mayImplicitlyCommit(sql: string, dialect: Dialect): boolean {
     first === 'shutdown' && dialect === 'mariadb';
 }
 
+/** Whether a statement leaves its session holding something that is not a transaction or a table lock, and that closing it
+ * would release: named locks, open handlers, XA branches, backup locks and LISTEN. Locks taken inside a routine are not visible here. */
+export function holdsSession(sql: string, dialect: Dialect): boolean {
+  const { tokens, uncertain, executable } = lexSql(sql, dialect);
+  if (uncertain || executable) return true;
+  const calls = (name: RegExp) => tokens.some((token, i) => name.test(token.text.replace(/^["`]|["`]$/g, '')) && isSymbol(tokens[i + 1], '('));
+  const [first, second] = tokens.map(lower);
+  if (dialect === 'postgres') return first === 'listen' || calls(/^pg_(?:try_)?advisory_lock(?:_shared)?$/i);
+  return first === 'handler' || first === 'xa' || first === 'backup' || first === 'lock' && second === 'instance' || calls(/^get_lock$/i);
+}
+
 /** Table locks a statement takes on its own session. They outlive the statement, and the server never reports them in its status. */
 export function mysqlTableLock(sql: string, dialect: Dialect): 'tables' | 'global' | 'released' | undefined {
   if (dialect === 'postgres') return;
