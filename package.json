@@ -363,7 +363,7 @@
           "minimum": 1,
           "maximum": 3600,
           "scope": "machine",
-          "description": "Production MySQL statement timeout in seconds for new sessions. Caps eligible SELECTs on the server and requests Stop for longer editor statements. A disconnected statement may still commit."
+          "description": "Production MySQL and MariaDB statement timeout in seconds for new sessions. Caps eligible SELECTs on MySQL and all statements on MariaDB, and requests Stop for longer editor statements. A disconnected statement outside a transaction may still commit."
         },
         "dbClient.recordProductionSql": {
           "type": "boolean",

@@ -597,6 +597,23 @@ export function mayWriteNontransactionally(sql: string, dialect: Dialect): boole
   return mysqlWrite.has(first.lower) || first.lower === 'load' && ['data', 'xml'].includes(lower(tokens[1]));
 }
 
+/** Whether closing the session cannot stop this statement from committing: with autocommit on, the server finishes a write
+ * whose client has gone. An open transaction prevents that. SQL inside a leading versioned comment runs, so it counts too. */
+export function mysqlAutocommitWrite(sql: string, dialect: Dialect): boolean {
+  if (dialect === 'postgres') return false;
+  let start = 0;
+  for (let m; (m = /^(?:\s+|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|\/\*M?!\d*|\/\*[\s\S]*?\*\/)/.exec(sql.slice(start)));) start += m[0].length;
+  const tokens = innerStatement(lexSql(sql.slice(start), dialect).tokens);
+  const first = lower(tokens[0]);
+  return tokens[0]?.kind === 'word' && (mysqlWrite.has(first) || first === 'load' && ['data', 'xml'].includes(lower(tokens[1])) ||
+    // REPLACE() and INSERT() are also functions, and FOR UPDATE ends a locking read.
+    first === 'with' && tokens.some((t, i) => t.kind === 'word' && mysqlWrite.has(t.lower) && !isSymbol(tokens[i + 1], '(') && lower(tokens[i - 1]) !== 'for'));
+}
+
+/** Statements that run a routine, prepared SQL or a compound block, whose effects are not visible in their own text. */
+export const partialEffectsStatement = (sql: string) => /^\s*(call|do|begin|if|case|loop|while|repeat|for|declare|execute|exec)\b/i.test(
+  sql.replace(/^(\s|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)*/, ''));
+
 /** Diagnostic reads and standalone rollback remain available during recovery. */
 export function mysqlRecoveryStatement(sql: string, dialect: Dialect): 'rollback' | 'diagnostics' | undefined {
   if (dialect === 'postgres') return;
@@ -621,12 +638,12 @@ export const readsOnly = (stmt: string, dialect: Dialect): boolean => readShape(
 
 /** The session also runs with TRANSACTION READ ONLY. Allow expressions such as COUNT(*)
  * while leaving ambiguous SQL, transaction changes and locking reads out of reporting. */
-export function mysqlReportingStatement(sql: string): boolean {
-  const lexed = lexSql(sql, 'mysql');
+export function mysqlReportingStatement(sql: string, dialect: Dialect = 'mysql'): boolean {
+  const lexed = lexSql(sql, dialect);
   const { tokens } = lexed;
   if (lexed.uncertain || lexed.executable || hasMultipleStatements(tokens)) return false;
-  if (lower(tokens[0]) === 'rollback') return mysqlRecoveryStatement(sql, 'mysql') === 'rollback';
-  if (lower(tokens[0]) !== 'select' && lower(tokens[0]) !== 'with') return readShape(lexed, 'mysql');
+  if (lower(tokens[0]) === 'rollback') return mysqlRecoveryStatement(sql, dialect) === 'rollback';
+  if (lower(tokens[0]) !== 'select' && lower(tokens[0]) !== 'with') return readShape(lexed, dialect);
   return selectShape(lexed) && !hasLockingClause(tokens) && !tokens.some(t => isSymbol(t, ':'));
 }
 
@@ -848,9 +865,64 @@ export function mayImplicitlyCommit(sql: string, dialect: Dialect): boolean {
     first === 'shutdown' && dialect === 'mariadb';
 }
 
-/** Why a statement can change every row or remove an object, or undefined. SQL the lexer cannot fully check is flagged on any such word. */
+const conditionWords = new Set(['and', 'or', 'xor', 'not', 'true', 'false', 'null', 'is', 'in', 'like', 'between', 'div', 'mod', 'unknown']);
+
+/** Whether a condition, or one side of an OR in it, holds for a whole table: it names no column, or compares one to itself. */
+function matchesEveryRow(tokens: SqlToken[], dialect: Dialect): boolean {
+  const splitAt = (separates: (i: number) => number) => {
+    const parts: SqlToken[][] = [[]];
+    for (let i = 0, depth = 0; i < tokens.length; i++) {
+      if (isSymbol(tokens[i], '(')) depth++;
+      else if (isSymbol(tokens[i], ')')) depth--;
+      const width = depth ? 0 : separates(i);
+      if (width) { parts.push([]); i += width - 1; }
+      else parts.at(-1)!.push(tokens[i]);
+    }
+    return parts;
+  };
+  const word = (i: number, value: string) => tokens[i].kind === 'word' && tokens[i].lower === value;
+  // PostgreSQL's || concatenates and its && tests overlap.
+  const pair = (i: number, value: string) => dialect !== 'postgres' && isSymbol(tokens[i], value) && isSymbol(tokens[i + 1], value);
+  const either = splitAt(i => word(i, 'or') ? 1 : pair(i, '|') ? 2 : 0);
+  if (either.length > 1) return either.some(part => matchesEveryRow(part, dialect));
+  const both = splitAt(i => word(i, 'and') ? 1 : pair(i, '&') ? 2 : 0);
+  if (both.length > 1) return both.every(part => matchesEveryRow(part, dialect));
+  if (isSymbol(tokens[0], '(')) {
+    let depth = 0;
+    const end = tokens.findIndex(t => (depth += isSymbol(t, '(') ? 1 : isSymbol(t, ')') ? -1 : 0) === 0);
+    if (end === tokens.length - 1) return matchesEveryRow(tokens.slice(1, -1), dialect);
+  }
+  const equals = tokens.findIndex(t => isSymbol(t, '='));
+  const side = (part: SqlToken[]) => part.map(t => t.lower).join(' ');
+  if (equals > 0 && tokens.every((t, i) => i === equals || identifier(t) || isSymbol(t, '.')) &&
+      side(tokens.slice(0, equals)) === side(tokens.slice(equals + 1))) return true;
+  // A function call such as RAND() and a MySQL @variable are not columns.
+  return tokens.length > 0 && !tokens.some((t, i) => identifier(t) && !(t.kind === 'word' && conditionWords.has(t.lower)) &&
+    !isSymbol(tokens[i + 1], '(') && !isSymbol(tokens[i - 1], '@'));
+}
+
+/** ALTER TABLE actions that discard rows or column values. Dropping an index, key, constraint, default or NOT NULL keeps them. */
+function discardsTableData(tokens: SqlToken[]): boolean {
+  const word = (t: SqlToken | undefined) => t?.kind === 'word' ? t.lower : '';
+  if (word(tokens[0]) !== 'alter' || !tokens.slice(1, 4).some(t => word(t) === 'table')) return false;
+  let depth = 0;
+  return tokens.some((t, i) => {
+    if (isSymbol(t, '(')) depth++;
+    else if (isSymbol(t, ')')) depth--;
+    if (depth || isSymbol(tokens[i - 1], '.')) return false;
+    if (word(t) === 'truncate') return word(tokens[i + 1]) === 'partition';
+    if (word(t) === 'discard') return ['partition', 'tablespace'].includes(word(tokens[i + 1]));
+    return word(t) === 'drop' && !['alter', 'column'].includes(word(tokens[i - 2])) &&
+      !['index', 'key', 'primary', 'foreign', 'constraint', 'check'].includes(word(tokens[i + 1]));
+  });
+}
+
+/** Why a statement can change every row, remove data or run SQL that is not shown, or undefined. SQL the lexer cannot fully check is flagged on any such word. */
 export function highRiskReason(sql: string, dialect: Dialect): string | undefined {
   const lexed = lexSql(sql, dialect);
+  const opening = innerStatement(lexed.tokens)[0];
+  const indirect = opening?.kind === 'word' && (['call', 'execute'].includes(opening.lower) || dialect === 'postgres' && opening.lower === 'do');
+  if (indirect) return `${opening.lower.toUpperCase()} runs SQL that is not checked here and can change or delete data.`;
   if (lexed.uncertain || lexed.executable || hasMultipleStatements(lexed.tokens)) {
     // The server runs the text right after a versioned comment's digits (/*!50000DROP ...), where \b sees no boundary.
     return /\b(?:update|delete|truncate|drop)\b/i.test(sql.replace(/\/\*M?!\d*/g, ' ')) ? 'This SQL could not be fully checked and may run UPDATE, DELETE, TRUNCATE or DROP.' : undefined;
@@ -860,21 +932,26 @@ export function highRiskReason(sql: string, dialect: Dialect): string | undefine
   if (word(tokens[0]) === 'truncate') return 'TRUNCATE deletes every row.';
   // A MySQL or MariaDB temporary object belongs to this session alone.
   if (word(tokens[0]) === 'drop' && word(tokens[1]) !== 'temporary') return 'DROP permanently removes database objects and any data in them.';
+  if (discardsTableData(tokens)) return 'This ALTER TABLE drops columns, partitions or other stored data and can permanently remove it.';
   // shortcut: UPDATE and DELETE count only at the start of the statement (after a SET STATEMENT ... FOR or (EXPLAIN) ANALYZE
-  // [FORMAT = x] prefix) or a parenthesized query; SQL run by CALL, DO, EXECUTE, functions or triggers is not inspected.
-  // Upgrade to a parser if those need this guard.
+  // [FORMAT = x] prefix) or a parenthesized query; SQL run by functions or triggers is not inspected, nor is a WHERE that
+  // names a column and still matches every row (id > 0). Upgrade to a parser if those need this guard.
   for (let i = 0; i < tokens.length; i++) {
     const verb = word(tokens[i]), prev = tokens[i - 1];
     if (verb !== 'update' && verb !== 'delete') continue;
     if (prev && !isSymbol(prev, '(') && !isSymbol(prev, ')') && !['analyze', 'analyse', 'verbose'].includes(word(prev))) continue;
     // Only a WHERE at the statement's own depth limits its rows; one in a subquery does not.
-    let depth = 0, where = false;
-    for (let j = i + 1; j < tokens.length && depth >= 0 && !where; j++) {
-      if (isSymbol(tokens[j], '(')) depth++;
-      else if (isSymbol(tokens[j], ')')) depth--;
-      else where = !depth && word(tokens[j]) === 'where';
+    let depth = 0, where = 0, end = i + 1;
+    for (; end < tokens.length; end++) {
+      if (isSymbol(tokens[end], '(')) depth++;
+      else if (isSymbol(tokens[end], ')') && --depth < 0) break;
+      else if (!depth && isSymbol(tokens[end], ';')) break;
+      else if (!depth && !where && word(tokens[end]) === 'where') where = end;
+      else if (!depth && where && ['order', 'limit', 'returning'].includes(word(tokens[end]))) break;
     }
-    if (!where) return `This ${verb.toUpperCase()} has no WHERE clause and can ${verb === 'update' ? 'change' : 'delete'} every row.`;
+    const effect = `can ${verb === 'update' ? 'change' : 'delete'} every row.`;
+    if (!where) return `This ${verb.toUpperCase()} has no WHERE clause and ${effect}`;
+    if (matchesEveryRow(tokens.slice(where + 1, end), dialect)) return `This ${verb.toUpperCase()} has a WHERE condition that does not depend on the row and ${effect}`;
   }
 }
 

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { splitStatements, splitForExecution, isCompleteStatementSelection, statementAt, uncertainSplit, triggerSqlPreview, isSelect, isEditableSelect, editableRelation, isTransactionControl, commitsTransaction, mayImplicitlyCommit, postgresEncodingCommand, requiresPostgresSessionAffinity,
-  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason } from './sql.ts';
+  endsPostgresTransaction, readsOnly, requiresProductionConfirmation, mayWriteNontransactionally, mysqlRecoveryStatement, setsSession, selectFrom, buildEdits, show, toCsv, queryMarkerScan, highRiskReason, mysqlAutocommitWrite } from './sql.ts';
 import type { Dialect } from './sql.ts';
 
 const texts = (sql: string, d: Dialect) => splitStatements(sql, d).map(s => s.text);
@@ -702,6 +702,57 @@ test('high-risk statements: UPDATE or DELETE without a top-level WHERE, TRUNCATE
     ['INSERT INTO orders VALUES (1) ON CONFLICT (id) DO UPDATE SET fee = 5', undefined],
     ['EXPLAIN (ANALYZE) UPDATE orders SET fee = 5', updateAll], ['DROP TABLE pg_temp.scratch', drop],
   ]);
+});
+
+test('a WHERE that does not depend on the row, ALTER TABLE that discards data, and indirect SQL are high-risk', () => {
+  const always = (verb: string, effect: string) => `This ${verb} has a WHERE condition that does not depend on the row and can ${effect} every row.`;
+  const alter = 'This ALTER TABLE drops columns, partitions or other stored data and can permanently remove it.';
+  for (const dialect of ['mysql', 'mariadb', 'postgres'] as const) {
+    for (const where of ['1 = 1', 'TRUE', '(1 = 1)', "'a' = 'a'", 'NOT 1 = 0', '1 BETWEEN 0 AND 2', 'RANDOM() < 2', 'id = id', 'orders.id = orders.id',
+      'id = 5 OR 1 = 1', '(id = 5 OR (2 > 1))', 'id = 5 AND 1 = 1 OR TRUE', '1 = 1 ORDER BY id LIMIT 10', '1 = 1;']) {
+      assert.equal(highRiskReason(`DELETE FROM orders WHERE ${where}`, dialect), always('DELETE', 'delete'), `${dialect}: ${where}`);
+      assert.equal(highRiskReason(`UPDATE orders SET fee = 5 WHERE ${where}`, dialect), always('UPDATE', 'change'), `${dialect}: ${where}`);
+    }
+    for (const where of ['id = 5', '1 = 1 AND id = 5', 'id BETWEEN 1 AND 5', 'id = 5 OR fee = 2', 'id IN (1, 2)', 'LOWER(name) = LOWER(note)', 'paid', 'orders.id = old.id',
+      'EXISTS (SELECT 1 FROM old WHERE old.id = orders.id)', 'id IS NOT NULL', 'id > 0']) {
+      assert.equal(highRiskReason(`DELETE FROM orders WHERE ${where}`, dialect), undefined, `${dialect}: ${where}`);
+    }
+    for (const action of ['DROP COLUMN note', 'DROP note', 'ADD paid INT, DROP COLUMN note', 'DROP CONSTRAINT fee_check, DROP COLUMN fee']) {
+      assert.equal(highRiskReason(`ALTER TABLE shop.orders ${action}`, dialect), alter, `${dialect}: ${action}`);
+    }
+    for (const action of ['ADD COLUMN note TEXT', 'DROP CONSTRAINT fee_check', 'ALTER COLUMN note DROP DEFAULT', 'ALTER note DROP DEFAULT', 'RENAME TO archive']) {
+      assert.equal(highRiskReason(`ALTER TABLE orders ${action}`, dialect), undefined, `${dialect}: ${action}`);
+    }
+    assert.equal(highRiskReason('CALL purge_orders()', dialect), 'CALL runs SQL that is not checked here and can change or delete data.');
+    assert.equal(highRiskReason('EXECUTE purge', dialect), 'EXECUTE runs SQL that is not checked here and can change or delete data.');
+  }
+  for (const dialect of ['mysql', 'mariadb'] as const) {
+    for (const where of ['@all = 1', 'id = 5 || 1', '1 && 1']) {
+      assert.equal(highRiskReason(`DELETE FROM orders WHERE ${where}`, dialect), always('DELETE', 'delete'), where);
+    }
+    for (const action of ['DROP PARTITION p0', 'TRUNCATE PARTITION p0', 'DISCARD TABLESPACE', 'DROP `key`']) {
+      assert.equal(highRiskReason(`ALTER TABLE orders ${action}`, dialect), alter, action);
+    }
+    for (const action of ['DROP INDEX fee_idx', 'DROP KEY fee_idx', 'DROP PRIMARY KEY', 'DROP FOREIGN KEY customer_fk']) {
+      assert.equal(highRiskReason(`ALTER TABLE orders ${action}`, dialect), undefined, action);
+    }
+    assert.equal(highRiskReason('DO SLEEP(1)', dialect), undefined);
+  }
+  assert.equal(highRiskReason("DELETE FROM orders WHERE name || 'x' = 'ax'", 'postgres'), undefined);
+  assert.match(highRiskReason('DO $$ BEGIN DELETE FROM orders; END $$', 'postgres') ?? '', /^DO runs SQL/);
+});
+
+test('MySQL-family writes that commit on their own are told apart from reads and from SQL a transaction cannot hold', () => {
+  for (const dialect of ['mysql', 'mariadb'] as const) {
+    for (const sql of ['UPDATE t SET a = 1', '/* note */ -- more\nDELETE FROM t', 'INSERT INTO t VALUES (1)', 'REPLACE INTO t VALUES (1)', "LOAD DATA INFILE 'x' INTO TABLE t",
+      'WITH q AS (SELECT 1) DELETE FROM t', '/*!50000 DELETE FROM t */', '/*M!100000 UPDATE t SET a = 1 */', 'DELETE /*+ NO_ICP(t) */ FROM t', "INSERT INTO t VALUES ('it\\'s')",
+      'SET STATEMENT max_statement_time=1 FOR UPDATE t SET a = 1']) assert.equal(mysqlAutocommitWrite(sql, dialect), true, sql);
+    for (const sql of ['SELECT * FROM t', "WITH q AS (SELECT 1 AS a) SELECT REPLACE(a, '1', '2') FROM q", 'WITH q AS (SELECT 1) SELECT * FROM q FOR UPDATE', 'EXPLAIN DELETE FROM t', 'CALL p()',
+      'ALTER TABLE t ADD a INT', 'CREATE TABLE t (a TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) /*!50100 ENGINE=InnoDB */', '/*!40101 SET NAMES utf8mb4 */', 'START TRANSACTION', 'COMMIT', 'ROLLBACK', '']) {
+      assert.equal(mysqlAutocommitWrite(sql, dialect), false, sql);
+    }
+  }
+  assert.equal(mysqlAutocommitWrite('DELETE FROM t', 'postgres'), false);
 });
 
 test('MariaDB SET STATEMENT ... FOR and ANALYZE FORMAT=... are classified by the statement they run', () => {

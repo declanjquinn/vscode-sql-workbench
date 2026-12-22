@@ -10,7 +10,7 @@ const { trustStorage } = require('./trusted-storage.cjs');
 const { ConnectionActionError, MySqlSessionMismatchError, MySqlSessionUnavailableError } = require('../src/connection-error.ts');
 const { PartialWriteStore } = require('../src/partial-write-store.ts');
 const { QueryBindingStore } = require('../src/query-binding-store.ts');
-const { postgresIsolationApproval, mysqlCloseOnStopChoice, mysqlWriteApproval } = require('../src/operation-target.ts');
+const { postgresIsolationApproval, mysqlCancellationApproval, mysqlCloseOnStopChoice, mysqlWriteApproval } = require('../src/operation-target.ts');
 const { join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -185,7 +185,9 @@ const navigatorFixture = fixture(`
       if (/^\\s*commit\\b/i.test(sql)) return { fields: [], raw: [], rows: [], command: 'ROLLBACK' };
       return { fields: [], raw: [], rows: [], affected: 1, warnings, command: String(sql).trim().split(/\\s+/, 1)[0].toUpperCase() };
     }
+    get transactionState() { return state.transactionState; }
     async transactionStatus() {
+      state.transactionStatusReads++;
       if (state.stallTransactionStatus) {
         state.stallTransactionStatus(this);
         return this.hold(new Promise(() => {}));
@@ -505,6 +507,8 @@ async function activateFresh({ profiles, active = 'mock', workspace, web = false
   state.rollbackOnTimeout = undefined;
   state.unknownOutcomes = new Map();
   state.transactionStatus = 'idle';
+  state.transactionState = undefined;
+  state.transactionStatusReads = 0;
   state.isolation = 'read committed';
   state.postgresNeedsUtf8 = false;
   state.currentSchema = 'public';
@@ -887,7 +891,9 @@ const profile = (overrides = {}) => ({
 });
 const writeProfile = overrides => {
   const cfg = profile(overrides);
-  if (cfg.engine === 'mysql' && cfg.production) cfg.mysqlWriteApproval = mysqlWriteApproval(cfg);
+  if (cfg.engine !== 'postgres' && cfg.production) cfg.mysqlWriteApproval = mysqlWriteApproval(cfg);
+  // A write outside a transaction needs a Stop that can end it. Tests of closing the session clear this.
+  if (cfg.engine !== 'postgres') cfg.mysqlCancellationRoute ??= mysqlCancellationApproval(cfg);
   return cfg;
 };
 const verifiedPostgresProfile = overrides => {
@@ -902,7 +908,7 @@ test('legacy production MySQL permits reporting, refuses writes in batches, and 
   window.activeTextEditor = editor('SELECT * FROM t');
   await state.commands.get('dbClient.execute')();
   const grid = state.results.sets[0];
-  assert.match(grid.readOnly, /production MySQL profile is read-only/);
+  assert.match(grid.readOnly, /production MySQL or MariaDB profile is read-only/);
   await state.results.onMessage({ type: 'apply', id: grid.id, changes: { updates: {}, inserts: [{ 1: 'Ada' }], deletes: [] } });
   assert.equal(state.backendWrites, 0);
   window.activeTextEditor = editor('SELECT 1; UPDATE t SET n = 1; SELECT 2');
@@ -3265,7 +3271,7 @@ test('MySQL and MariaDB DDL warns before dispatch and retains earlier-commit gui
 });
 
 test('production confirmations lead with the high-risk reason', async () => {
-  await activateFresh({ profiles: [profile({ engine: 'mariadb', port: 3306, production: true })] });
+  await activateFresh({ profiles: [writeProfile({ engine: 'mariadb', port: 3306, production: true })] });
   const { window } = state.vscode;
   const warning = window.showWarningMessage;
   const details = [];
@@ -3282,6 +3288,124 @@ test('production confirmations lead with the high-risk reason', async () => {
   } finally { window.showWarningMessage = warning; }
 });
 
+const recordWarnings = async (answer, action) => {
+  const { window } = state.vscode;
+  const warning = window.showWarningMessage;
+  const prompts = [], notices = [];
+  window.showWarningMessage = async (message, options, button) => {
+    if (!button) return void notices.push(message);
+    prompts.push(options.detail);
+    return answer(options.detail) ? button : undefined;
+  };
+  try { await action(); }
+  finally { window.showWarningMessage = warning; }
+  return { prompts, notices };
+};
+const runSql = async (sql, uri) => {
+  state.vscode.window.activeTextEditor = editor(sql, uri);
+  await state.commands.get('dbClient.execute')();
+};
+
+test('a production write that Stop could not undo needs an open transaction', async () => {
+  const sql = 'UPDATE t SET name = NULL WHERE id = 1';
+  for (const engine of ['mysql', 'mariadb']) {
+    const cfg = writeProfile({ engine, port: 3306, production: true });
+    const closing = { ...cfg, mysqlCancellationRoute: mysqlCloseOnStopChoice(cfg) };
+    // A profile saved before Stop was a required choice also closes its session.
+    for (const saved of [closing, { ...cfg, mysqlCancellationRoute: undefined }]) {
+      await activateFresh({ profiles: [saved] });
+      state.transactionState = 'idle';
+      const { prompts } = await recordWarnings(() => true, () => runSql(sql));
+      assert.deepEqual([prompts, state.queryCalls], [[], []]);
+      assert.match(state.errors.at(-1), /would commit even if you stop it.*START TRANSACTION first/);
+      assert.equal(state.transactionStatusReads, 0);
+    }
+    for (const transactionState of ['open', 'manual']) {
+      await activateFresh({ profiles: [closing] });
+      state.transactionState = transactionState;
+      assert.deepEqual((await recordWarnings(() => true, () => runSql(sql))).prompts, [sql]);
+      assert.deepEqual([state.queryCalls, state.transactionStatusReads], [[sql], 0]);
+    }
+    // An error carries no status, so the state it leaves is read from the server.
+    for (const [status, calls] of [['active', [sql]], ['idle', []]]) {
+      await activateFresh({ profiles: [closing] });
+      Object.assign(state, { transactionState: 'unknown', transactionStatus: status });
+      await recordWarnings(() => true, () => runSql(sql));
+      assert.deepEqual([state.queryCalls, state.transactionStatusReads], [calls, 1]);
+    }
+    for (const allowed of [cfg, writeProfile({ engine, port: 3306, production: false, mysqlCancellationRoute: mysqlCloseOnStopChoice({ ...cfg, production: false }) })]) {
+      await activateFresh({ profiles: [allowed] });
+      state.transactionState = 'idle';
+      await recordWarnings(() => true, () => runSql(sql));
+      assert.deepEqual(state.queryCalls, [sql]);
+    }
+    // No transaction can hold DDL or a procedure that commits, so their confirmation says what Stop cannot do.
+    for (const [profile, warned] of [[closing, true], [cfg, false]]) {
+      await activateFresh({ profiles: [profile] });
+      state.transactionState = 'idle';
+      const { prompts } = await recordWarnings(() => true, () => runSql('CALL post_batch(7);\nALTER TABLE t ADD note TEXT;\nSTART TRANSACTION;\nSELECT * FROM t'));
+      assert.deepEqual(prompts.map(detail => /server may still finish and commit this statement/.test(detail)), [warned, warned, false, false]);
+    }
+  }
+});
+
+test('an open transaction stays visible and a run that ends early says so', async () => {
+  const open = /transaction is still open.*Run COMMIT or ROLLBACK/;
+  for (const production of [true, false]) {
+    const cfg = writeProfile({ engine: 'mysql', port: 3306, production });
+    await activateFresh({ profiles: [cfg] });
+    const background = () => state.status.backgroundColor?.id;
+    const quiet = production ? 'statusBarItem.warningBackground' : undefined;
+    state.transactionState = 'idle';
+    const track = sql => { state.transactionState = /^BEGIN/.test(sql) ? 'open' : /^(COMMIT|ROLLBACK)/.test(sql) ? 'idle' : state.transactionState; };
+    state.queryResponse = track;
+    const script = 'BEGIN;\nDELETE FROM t;\nCOMMIT';
+
+    // Cancelling a confirmation leaves the transaction to the user. It is never committed or rolled back for them.
+    const cancelled = await recordWarnings(detail => !/DELETE/.test(detail), () => runSql(script));
+    assert.deepEqual(state.queryCalls, ['BEGIN']);
+    assert.equal(cancelled.notices.filter(text => open.test(text)).length, 1);
+    assert.match(state.status.text, /\$\(warning\) Open transaction$/);
+    assert.match(state.status.tooltip, /not committed and it can hold locks/);
+    assert.equal(background(), production ? 'statusBarItem.errorBackground' : 'statusBarItem.warningBackground');
+
+    const finished = await recordWarnings(() => true, () => runSql('ROLLBACK'));
+    assert.deepEqual(finished.notices, []);
+    assert.doesNotMatch(state.status.text, /transaction/i);
+    assert.equal(background(), quiet);
+
+    state.queryFailure = { sql: 'DELETE FROM t', error: Object.assign(new Error('Cannot delete a parent row'), { errno: 1451, code: 'ER_ROW_IS_REFERENCED_2', sqlState: '23000' }) };
+    const failed = await recordWarnings(() => true, () => runSql(script));
+    assert.ok(!state.queryCalls.includes('COMMIT'));
+    assert.equal(failed.notices.filter(text => open.test(text)).length, 1);
+    state.transactionState = 'unknown';
+    await runSql('SHOW WARNINGS');
+    assert.match(state.status.text, /Transaction may be open$/);
+
+    // Starting a transaction on purpose needs no warning, and the end of the session ends its transaction.
+    state.queryFailure = undefined;
+    assert.deepEqual((await recordWarnings(() => true, () => runSql('BEGIN'))).notices, []);
+    assert.match(state.status.text, /Open transaction$/);
+    state.connections.sharedDrivers.clear();
+    state.targetChanged();
+    assert.doesNotMatch(state.status.text, /transaction/i);
+  }
+});
+
+test('an open transaction on another connection is visible from the active editor', async () => {
+  const first = writeProfile({ id: 'first', name: 'First', engine: 'mysql', port: 3306, production: false });
+  const second = writeProfile({ id: 'second', name: 'Second', engine: 'mysql', port: 3307, production: false });
+  await activateFresh({ profiles: [first, second], active: 'first' });
+  state.transactionState = 'open';
+  await runSql('BEGIN', 'untitled:first.sql');
+  const retained = state.connections.sharedDrivers.get('first');
+  Object.defineProperty(retained, 'transactionState', { value: 'open' });
+  state.transactionState = 'idle';
+  await state.connections.setActive(second);
+  assert.match(state.status.text, /Second.*Open transaction in another SQL session$/);
+  assert.match(state.status.tooltip, /Return to untitled:first\.sql and run COMMIT or ROLLBACK/);
+});
+
 test('development profiles confirm each high-risk statement with its target, and nothing else', async () => {
   await activateFresh();
   const { window } = state.vscode;
@@ -3290,7 +3414,8 @@ test('development profiles confirm each high-risk statement with its target, and
   let answer = 'Run';
   window.showWarningMessage = async (message, { detail }, action) => { prompts.push({ message, detail }); return answer && action; };
   try {
-    const batch = ['SELECT 1', 'DELETE FROM t', "UPDATE t SET name = 'x' WHERE id = 1", 'TRUNCATE t', 'DROP TABLE t'];
+    const batch = ['SELECT 1', 'DELETE FROM t', "UPDATE t SET name = 'x' WHERE id = 1", 'TRUNCATE t', 'DROP TABLE t',
+      'DELETE FROM t WHERE 1 = 1', 'ALTER TABLE t DROP COLUMN name', 'ALTER TABLE t ADD note TEXT', 'CALL purge()'];
     window.activeTextEditor = editor(batch.join(';\n'));
     await state.commands.get('dbClient.execute')();
     assert.deepEqual(state.queryCalls.filter(sql => batch.includes(sql)), batch);
@@ -3298,6 +3423,9 @@ test('development profiles confirm each high-risk statement with its target, and
       'This DELETE has no WHERE clause and can delete every row.\n\nDELETE FROM t',
       'TRUNCATE deletes every row.\n\nTRUNCATE t',
       'DROP permanently removes database objects and any data in them.\n\nDROP TABLE t',
+      'This DELETE has a WHERE condition that does not depend on the row and can delete every row.\n\nDELETE FROM t WHERE 1 = 1',
+      'This ALTER TABLE drops columns, partitions or other stored data and can permanently remove it.\n\nALTER TABLE t DROP COLUMN name',
+      'CALL runs SQL that is not checked here and can change or delete data.\n\nCALL purge()',
     ]);
     for (const { message } of prompts) assert.match(message, /^Run this statement\?\nConnection · Mock PostgreSQL · 127\.0\.0\.1:5432 · .*Schema public/);
 

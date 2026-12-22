@@ -118,20 +118,22 @@ for (const cfg of configs) {
   const names = async () => (await d.query('SELECT name FROM customer ORDER BY id')).rows.map(r => r[0]);
   after(() => d?.close());
 
-  if (e === 'mysql' && cfg.ssl) {
-    test('mysql: reporting sessions verify account, roles, helper, read-only mode and time budget', async () => {
+  if (e !== 'postgres' && cfg.ssl) {
+    test(`${e}: reporting sessions verify account, roles, helper, read-only mode and time budget`, async () => {
       const reader = { ...cfg, database: cfg.schema, production: true, user: 'fixture_readonly' };
       const session = await open({ ...reader, mysqlCancellationRoute: mysqlCancellationApproval(reader) }, readonlyPassword, undefined, undefined, 2);
       try {
         const helper = await open(reader, readonlyPassword);
         try {
           assert.match(session.mysqlAccount!.role, /^fixture_readonly@/);
-          assert.equal(session.mysqlQueryTimeoutMs, 2000);
+          // MariaDB's own limit covers every statement, so the editor's Stop is only a later fallback there.
+          assert.equal(session.mysqlQueryTimeoutMs, e === 'mariadb' ? 4000 : 2000);
           assert.equal(await session.schemaForConfirmation!(helper), cfg.schema);
-          const [row] = (await session.query('SELECT @@SESSION.max_execution_time, VERSION(), CURRENT_USER()')).rows;
+          const [row] = (await session.query(`SELECT @@SESSION.${e === 'mariadb' ? 'max_statement_time * 1000' : 'max_execution_time'}, VERSION(), CURRENT_USER()`)).rows;
           assert.ok(Number(row[0]) > 0 && Number(row[0]) <= 2000);
           assert.equal(session.mysqlAccount!.role, row[2]);
-          if (parseInt(String(row[1]), 10) >= 8) {
+          if (e === 'mariadb') assert.equal(session.mysqlAccount!.loginRoles, 'NONE');
+          else if (parseInt(String(row[1]), 10) >= 8) {
             assert.equal(session.mysqlAccount!.loginRoles, (await session.query('SELECT CURRENT_ROLE()')).rows[0][0]);
           }
           assert.ok((await session.query('SELECT COUNT(*) FROM customer')).rows.length);
@@ -143,7 +145,7 @@ for (const cfg of configs) {
       } finally { await session.close(); }
     });
 
-    test('mysql: reporting mode protects even a writable login and keeps a distinct confirmed-write session', async () => {
+    test(`${e}: reporting mode protects even a writable login and keeps a distinct confirmed-write session`, async () => {
       const profile = { ...cfg, database: cfg.schema, production: true, user: 'fixture_writer' };
       const reader = await open(profile, writerPassword);
       const noop = 'UPDATE customer SET name = name WHERE 1 = 0';
@@ -152,7 +154,7 @@ for (const cfg of configs) {
         const writer = await open({ ...profile, mysqlWriteApproval: mysqlWriteApproval(profile) }, writerPassword);
         try {
           assert.equal((await writer.query(noop)).affected, 0);
-          assert.equal(writer.mysqlQueryTimeoutMs, 30000);
+          assert.equal(writer.mysqlQueryTimeoutMs, e === 'mariadb' ? 32000 : 30000);
         } finally { await writer.close(); }
       } finally { await reader.close(); }
     });
@@ -192,6 +194,134 @@ for (const cfg of configs) {
     // later tests edit customer; reset it so the suite can be re-run
     await d.query('DELETE FROM customer');
     await d.query("INSERT INTO customer VALUES (1, 'Ada', NULL), (2, 'Grace', 'vip'), (3, 'Linus', NULL)");
+  });
+
+  if (e !== 'postgres' && cfg.ssl) {
+    test(`${e}: a function that clears read-only mode cannot unlock the reporting statements after it`, async () => {
+      const suffix = randomUUID().replaceAll('-', '').slice(0, 12), table = `unlock_${suffix}`;
+      const [unlock, write] = ['fn_unlock_', 'fn_write_'].map(name => name + suffix);
+      const variable = e === 'mariadb' ? 'tx_read_only' : (await d.query("SHOW VARIABLES LIKE '%_read_only'")).rows.some(row => row[0] === 'transaction_read_only') ? 'transaction_read_only' : 'tx_read_only';
+      await d.query('SET GLOBAL log_bin_trust_function_creators = 1');
+      await d.query(`CREATE TABLE ${table} (v INT)`);
+      await d.query(`CREATE FUNCTION ${unlock}() RETURNS INT DETERMINISTIC BEGIN SET SESSION ${variable} = 0; RETURN 1; END`);
+      await d.query(`CREATE FUNCTION ${write}() RETURNS INT DETERMINISTIC BEGIN INSERT INTO ${table} VALUES (1); RETURN 1; END`);
+      const reader = await open({ ...cfg, database: cfg.schema, production: true }, cfg.password);
+      const user = (sql: string) => reader.query(sql, undefined, undefined, undefined, true);
+      try {
+        for (const between of ['SHOW TABLES', 'SELECT 1', `SELECT * FROM ${table}`]) {
+          await user(`SELECT ${unlock}()`);
+          await user(between);
+          await assert.rejects(user(`SELECT ${write}()`), { errno: 1792 }, between);
+        }
+        // Diagnostics still describe the user's previous statement.
+        assert.equal((await user("SELECT CAST('a' AS SIGNED)")).warnings, 1);
+        assert.equal((await user('SHOW WARNINGS')).rows.length, 1);
+        assert.deepEqual((await d.query(`SELECT COUNT(*) FROM ${table}`)).rows.map(row => Number(row[0])), [0]);
+      } finally {
+        await reader.close();
+        await d.query(`DROP TABLE ${table}`);
+        for (const name of [unlock, write]) await d.query(`DROP FUNCTION ${name}`);
+      }
+    });
+
+    test(`${e}: closing the session undoes a running write only inside a transaction`, async () => {
+      const table = `close_${randomUUID().replaceAll('-', '')}`;
+      const slow = `UPDATE ${table} SET v = 1 + 0 * LENGTH(SHA2(REPEAT(id, 400000), 256))`;
+      await d.query(`CREATE TABLE ${table} (id INT AUTO_INCREMENT PRIMARY KEY, v INT)`);
+      await d.query(`INSERT INTO ${table} (v) SELECT 0 FROM information_schema.columns LIMIT 1500`);
+      const profile = { ...cfg, database: cfg.schema, production: true };
+      try {
+        for (const [begin, changed] of [[true, false], [false, true]] as const) {
+          const writer = await open({ ...profile, mysqlWriteApproval: mysqlWriteApproval(profile) }, cfg.password);
+          const thread = (await writer.query('SELECT CONNECTION_ID()')).rows[0][0];
+          assert.equal(writer.transactionState, 'idle');
+          if (begin) await writer.query('START TRANSACTION');
+          assert.equal(writer.transactionState, begin ? 'open' : 'idle');
+          const running = assert.rejects(writer.query(slow), /server may still finish/);
+          await new Promise(resolve => setTimeout(resolve, 300));
+          assert.equal(await writer.cancel(), 'disconnected');
+          await running;
+          assert.equal(writer.transactionState, 'idle');
+          for (;;) {
+            const [[live]] = (await d.query('SELECT COUNT(*) FROM information_schema.processlist WHERE id = ?', [thread])).rows;
+            if (!Number(live)) break;
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+          const [[count]] = (await d.query(`SELECT COUNT(*) FROM ${table} WHERE v = 1`)).rows;
+          assert.equal(Number(count) > 0, changed);
+        }
+      } finally { await d.query(`DROP TABLE ${table}`); }
+    });
+
+    test(`${e}: production refuses a server of the other type`, async () => {
+      const other = { ...cfg, engine: e === 'mysql' ? 'mariadb' as const : 'mysql' as const, database: cfg.schema, production: true };
+      await assert.rejects(open(other, cfg.password), /Choose the matching database type/);
+    });
+  }
+
+  if (e === 'mariadb' && cfg.ssl) test('mariadb: the production time limit undoes a long write and keeps its transaction', async () => {
+    const table = `limit_${randomUUID().replaceAll('-', '')}`;
+    await d.query(`CREATE TABLE ${table} (id INT AUTO_INCREMENT PRIMARY KEY, v INT)`);
+    await d.query(`INSERT INTO ${table} (v) SELECT 0 FROM information_schema.columns LIMIT 1500`);
+    const profile = { ...cfg, database: cfg.schema, production: true };
+    const writer = await open({ ...profile, mysqlWriteApproval: mysqlWriteApproval(profile) }, cfg.password, undefined, undefined, 1);
+    const slow = `UPDATE ${table} SET v = 2 WHERE SLEEP(0.01) = 0 AND id > 1`;
+    const count = async (session: Driver, v: number) => Number((await session.query(`SELECT COUNT(*) FROM ${table} WHERE v = ${v}`)).rows[0][0]);
+    try {
+      await assert.rejects(writer.query(slow), { errno: 1969 });
+      assert.equal(await count(d, 2), 0);
+      await writer.query('START TRANSACTION');
+      await writer.query(`UPDATE ${table} SET v = 1 WHERE id = 1`);
+      await assert.rejects(writer.query(slow), { errno: 1969 });
+      assert.equal(writer.transactionState, 'open');
+      assert.deepEqual([await count(writer, 1), await count(writer, 2)], [1, 0]);
+      await writer.query('COMMIT');
+      assert.deepEqual([await count(d, 1), await count(d, 2)], [1, 0]);
+    } finally {
+      await writer.close();
+      await d.query(`DROP TABLE ${table}`);
+    }
+  });
+
+  if (e !== 'postgres') test(`${e}: the transaction state follows the server and admits when an error leaves it unknown`, async () => {
+    const table = `state_${randomUUID().replaceAll('-', '')}`;
+    const c = await connect();
+    try {
+      await c.setSchema(cfg.schema);
+      await c.query(`CREATE TABLE ${table} (id INT PRIMARY KEY)`);
+      assert.equal(c.transactionState, 'idle');
+      await c.query('START TRANSACTION');
+      await c.query(`INSERT INTO ${table} VALUES (1)`);
+      await assert.rejects(c.query(`INSERT INTO ${table} VALUES (1)`), { errno: 1062 });
+      assert.equal(c.transactionState, 'open');
+      // This DDL commits before it fails, and the error does not say so.
+      await assert.rejects(c.query(`ALTER TABLE ${table} ADD COLUMN id INT`), { errno: 1060 });
+      assert.equal(c.transactionState, 'unknown');
+      assert.equal(await status(c), 'idle');
+      assert.equal(c.transactionState, 'idle');
+      await c.query('SET autocommit = 0');
+      assert.equal(c.transactionState, 'manual');
+      await c.query(`SELECT * FROM ${table}`);
+      assert.equal(c.transactionState, 'open');
+      await c.query('ROLLBACK');
+      assert.equal(c.transactionState, 'manual');
+    } finally {
+      await c.close();
+      await d.query(`DROP TABLE ${table}`);
+    }
+  });
+  else test('postgres: the transaction state follows the server', async () => {
+    const c = await connect();
+    try {
+      assert.equal(c.transactionState, 'idle');
+      await c.query('BEGIN');
+      assert.equal(c.transactionState, 'open');
+      await assert.rejects(c.query('SELECT 1 / 0'));
+      assert.equal(await status(c), 'failed');
+      assert.equal(c.transactionState, 'open');
+      await c.query('ROLLBACK');
+      assert.equal(c.transactionState, 'idle');
+    } finally { await c.close(); }
   });
 
   test(`${e}: fetching starts once for buffered rows`, async () => {
