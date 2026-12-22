@@ -188,6 +188,14 @@ script whose statement boundaries are uncertain, for example after a stored prog
   MySQL/MariaDB server keeps the session, its open transaction and its locks until its own `wait_timeout` or TCP
   keepalive ends it, which can take hours. Commit or roll back before leaving. To shorten it for one session, run
   `SET SESSION wait_timeout = <seconds>`, which also ends that session after the same idle time while connected.
+- **Idle production sessions.** SQL Workbench closes a production session that ran nothing for
+  `dbClient.productionIdleMinutes` minutes (default 15, `0` turns it off). This never ends unfinished work: a session
+  stays open while the server reports an open transaction or autocommit off, while the transaction state is unknown,
+  after `LOCK TABLES`, `GET_LOCK`, `HANDLER`, `XA`, `LISTEN` or a PostgreSQL advisory lock, while a command runs or
+  waits for your answer, and while its grid has unapplied edits. Locks taken inside a routine or a prepared statement
+  are not detected. Grids from a closed session become read-only until you run the query again. After plain reads the next
+  run opens a new session by itself. After anything else it stops once and tells you that temporary tables, variables and
+  settings such as `USE` are gone. The timer needs VS Code to be running and the network to be up.
 - **Sessions.** SQL files without a bound target share one session per connection. A *Shared SQL session* note in
   confirmations shows that other editors share its transaction. A query tab opened from the Schemas view (New Query,
   Select Rows) is bound to a connection and schema by a `-- SQL Workbench bound query <token>` line and gets its own
@@ -347,6 +355,7 @@ afterwards. If the outcome cannot be confirmed, the grid is frozen and the next 
 | `dbClient.rowLimit` | `1000` | Maximum rows kept per result. `0` disables the row cap. Use SQL `LIMIT` to bound MySQL/MariaDB table reads. |
 | `dbClient.lockWaitTimeout` | `10` | Seconds a MySQL/MariaDB SQL session may wait for a metadata lock. `0` keeps the server's value. Applies to sessions opened afterwards. Machine-scoped. |
 | `dbClient.mysqlProductionTimeoutSeconds` | `30` | Seconds per production MySQL or MariaDB editor statement, from 1 to 3600. Applies to newly opened sessions. Machine-scoped. |
+| `dbClient.productionIdleMinutes` | `15` | Minutes before an unused production session closes. Never closes one with an open transaction. `0` turns it off. Machine-scoped. |
 | `dbClient.recordProductionSql` | `false` | Keep SQL text and server messages in Query History for Production profiles. Machine-scoped. |
 
 Per-profile settings: Use SSL (with optional CA file and TLS certificate hostname), Production, *Query cancellation*

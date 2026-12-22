@@ -543,6 +543,75 @@ test('a query reconnects to its saved schema after losing a transaction-local sc
   assert.equal(scope.sessionSchema, undefined);
 });
 
+test('only idle production sessions without a transaction close', async t => {
+  const { Connections } = await imported;
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const limit = 60_000;
+  const open = async (id, overrides = {}) => {
+    const cfg = config({ id, engine: 'mysql', port: 3306, production: true, ...overrides });
+    cfg.mysqlCancellationRoute = mysqlCloseOnStopChoice(cfg);
+    const conns = new Connections(context(cfg));
+    const driver = await conns.driver(cfg);
+    driver.transactionState = 'idle';
+    return { cfg, conns, driver };
+  };
+  const { cfg, conns, driver } = await open('idle-close');
+  const scope = { cfg, schema: 'shop', document: { isClosed: false } };
+  const bound = await conns.queryDriver(scope);
+  bound.transactionState = 'idle';
+  await conns.withMetadata(cfg, async () => {});
+  const metadata = opens.at(-1);
+  const idle = () => conns.idleProductionSessions(limit).map(session => session.driver);
+
+  t.mock.timers.tick(limit - 1);
+  assert.deepEqual(idle(), []);
+  await conns.runInSession(cfg, driver, undefined, async () => {});
+  t.mock.timers.tick(1);
+  assert.deepEqual(idle(), [bound]);
+  t.mock.timers.tick(limit);
+  for (const transactionState of ['open', 'unknown', 'manual', undefined]) {
+    driver.transactionState = transactionState;
+    assert.deepEqual(idle(), [bound], String(transactionState));
+  }
+  driver.transactionState = 'idle';
+  driver.busy = true;
+  assert.deepEqual(idle(), [bound]);
+  driver.busy = false;
+  let finish;
+  const running = conns.runInSession(cfg, driver, undefined, () => new Promise(resolve => { finish = resolve; }));
+  await sleep(1);
+  t.mock.timers.tick(limit);
+  assert.deepEqual(idle(), [bound]);
+  finish();
+  await running;
+  t.mock.timers.tick(limit);
+  assert.deepEqual(idle(), [driver, bound]);
+
+  // Nothing to report after plain reads. Otherwise the next run stops once, says why, and then opens a new session.
+  const epoch = conns.epochs.get(cfg.id);
+  conns.closeIdle(cfg.id, driver, false);
+  conns.closeIdle(scope, bound, true);
+  conns.closeIdleMetadata(limit);
+  await sleep(1);
+  assert.deepEqual([driver.closed, bound.closed, metadata.closed], [true, true, true]);
+  assert.equal(conns.epochs.get(cfg.id), epoch);
+  assert.doesNotThrow(() => conns.checkLost(cfg.id));
+  assert.throws(() => conns.checkLost(scope), /because it was idle\. No transaction was open\./);
+  assert.doesNotThrow(() => conns.checkLost(scope));
+  assert.notEqual(await conns.driver(cfg), driver);
+  const replacement = await conns.queryDriver(scope);
+  assert.notEqual(replacement, bound);
+  // A stale choice cannot close the replacement, and a real loss keeps its own message.
+  conns.closeIdle(scope, bound, true);
+  assert.equal(replacement.closed, false);
+  replacement.onLost();
+  assert.throws(() => conns.checkLost(scope), /connection was lost/i);
+
+  const development = await open('idle-development', { production: false });
+  t.mock.timers.tick(limit * 10);
+  assert.deepEqual(development.conns.idleProductionSessions(limit), []);
+});
+
 test('opening a new bound session requires verified affinity on production PostgreSQL', async () => {
   const { Connections } = await imported;
   const cfg = config({ id: 'scoped-pool', production: true });
